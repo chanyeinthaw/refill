@@ -4,8 +4,7 @@
 
 use crate::db::{self, Db, Phase, Target};
 use crate::pipeline::Signer;
-use crate::{data_dir, device, profile};
-use anyhow::bail;
+use crate::{account, data_dir, device, profile};
 use std::fs::File;
 use std::path::Path;
 use std::time::Duration;
@@ -36,16 +35,13 @@ pub fn is_due(t: &Target, now: i64) -> bool {
     expiring && !backing_off
 }
 
-/// The stored team and identity, as a signer.
-pub fn settings(db: &Db) -> anyhow::Result<(String, String)> {
-    match (db.setting("team")?, db.setting("identity")?) {
-        (Some(t), Some(i)) => Ok((t, i)),
-        _ => bail!("run `refill setup --team <TEAM> --identity <IDENTITY>` first"),
+pub fn signer(account: &account::Account) -> Signer<'_> {
+    Signer {
+        template: Path::new(TEMPLATE),
+        team: &account.team,
+        identity: &account.identity,
+        min_validity: REFRESH_WITHIN,
     }
-}
-
-pub fn signer<'a>(team: &'a str, identity: &'a str) -> Signer<'a> {
-    Signer { template: Path::new(TEMPLATE), team, identity, min_validity: REFRESH_WITHIN }
 }
 
 /// Refreshes due targets (or all with `force`) on paired devices, one at a time.
@@ -55,13 +51,15 @@ pub fn run(db: &Db, force: bool) -> anyhow::Result<Vec<Outcome>> {
     if due.is_empty() {
         return Ok(Vec::new());
     }
-    let (team, identity) = settings(db)?;
-    let signer = signer(&team, &identity);
+    let accounts = account::list()?;
     let paired: Vec<String> = device::list()?.into_iter().map(|d| d.udid).collect();
 
     let mut outcomes = Vec::new();
     for t in due.into_iter().filter(|t| paired.contains(&t.udid)) {
-        let result = refresh_one(db, &signer, &t);
+        let result = match accounts.iter().find(|a| a.team == t.app.team) {
+            Some(a) => refresh_one(db, &signer(a), &t),
+            None => Err(anyhow::anyhow!("not signed in to team {} in Xcode", t.app.team)),
+        };
         match &result {
             Ok(expires) => db.record_install(t.app.id, &t.udid, Ok(*expires))?,
             Err(e) => db.record_install(t.app.id, &t.udid, Err(&format!("{e:#}")))?,
@@ -78,7 +76,7 @@ fn refresh_one(db: &Db, signer: &Signer, t: &Target) -> anyhow::Result<i64> {
         check_app_id(db, signer.team, id)
     })?;
     for id in &signed.bundle_ids {
-        db.record_app_id(id)?;
+        db.record_app_id(signer.team, id)?;
     }
     if signed.bundle_ids[0] != t.app.bundle_id {
         db.set_bundle_id(t.app.id, &signed.bundle_ids[0])?;
@@ -92,9 +90,9 @@ fn refresh_one(db: &Db, signer: &Signer, t: &Target) -> anyhow::Result<i64> {
 /// has profiles for predate Refill and are recorded as free.
 pub fn check_app_id(db: &Db, team: &str, id: &str) -> anyhow::Result<()> {
     if profile::any_cached(team, id)? {
-        db.record_app_id_at(id, 0)?;
+        db.record_app_id_at(team, id, 0)?;
     }
-    db.check_app_id(id)
+    db.check_app_id(team, id)
 }
 
 /// Runs forever: waits for the agent lock (one worker across the LaunchAgent and open app

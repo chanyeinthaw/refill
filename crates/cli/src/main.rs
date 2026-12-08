@@ -1,6 +1,7 @@
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use refill_core::db::{self, Db};
+use refill_core::account::{self, Account};
 use refill_core::{data_dir, device, ipa, refresh, register};
 use std::path::PathBuf;
 use std::process::Command;
@@ -15,19 +16,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Store the signing team and identity.
-    Setup {
-        #[arg(long)]
-        team: String,
-        /// codesign identity, e.g. "Apple Development: you@example.com" or its SHA-1.
-        #[arg(long)]
-        identity: String,
-    },
+    /// List the accounts signed in to Xcode (Apple Development certificates in the keychain).
+    Accounts,
     /// List paired physical devices.
     Devices,
     /// Register an unsigned IPA and the devices to keep it installed on.
     Add {
         ipa: PathBuf,
+        /// Team ID or Apple ID to sign with; needed only with several accounts.
+        #[arg(long)]
+        account: Option<String>,
         #[arg(long = "device", required = true)]
         devices: Vec<String>,
     },
@@ -47,6 +45,8 @@ enum Cmd {
     Sign {
         ipa: PathBuf,
         #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
         device: String,
         /// Copy the signed .app here.
         #[arg(long)]
@@ -59,28 +59,31 @@ fn main() -> anyhow::Result<()> {
     let db = Db::open(&refresh::db_path())?;
 
     match Cli::parse().cmd {
-        Cmd::Setup { team, identity } => {
-            db.set_setting("team", &team)?;
-            db.set_setting("identity", &identity)?;
+        Cmd::Accounts => {
+            for a in account::list()? {
+                println!("{}  {}  {}/{} App IDs this week", a.team, a.name, db.app_ids_used(&a.team)?, db::APP_ID_LIMIT);
+            }
         }
         Cmd::Devices => {
             for d in device::list()? {
                 println!("{}  {}  ({})", d.udid, d.name, d.tunnel_state);
             }
         }
-        Cmd::Add { ipa, devices } => {
-            let name = register::register(&db, &ipa, &devices)?;
+        Cmd::Add { ipa, account, devices } => {
+            let account = choose_account(account.as_deref())?;
+            let name = register::register(&db, &ipa, &account.team, &devices)?;
             println!("{name} → {}", devices.join(", "));
         }
         Cmd::Status => status(&db)?,
         Cmd::Refresh { force } => refresh_once(&db, force)?,
         Cmd::Agent => refresh::agent(|line| eprintln!("{line}")),
         Cmd::InstallAgent => install_agent()?,
-        Cmd::Sign { ipa, device, out } => {
-            let (team, identity) = refresh::settings(&db)?;
-            let signer = refresh::signer(&team, &identity);
+        Cmd::Sign { ipa, account, device, out } => {
+            let account = choose_account(account.as_deref())?;
+            let signer = refresh::signer(&account);
+            let team = &account.team;
             let app_id = ipa::Unpacked::extract(&ipa)?.bundles()?.0.bundle_id;
-            let signed = signer.sign(&ipa, &device, &app_id, &|id| refresh::check_app_id(&db, &team, id))?;
+            let signed = signer.sign(&ipa, &device, &app_id, &|id| refresh::check_app_id(&db, team, id))?;
             let dest = out.join(signed.unpacked.app.file_name().context("app has a name")?);
             let ok = Command::new("/usr/bin/ditto").arg(&signed.unpacked.app).arg(&dest).status()?;
             anyhow::ensure!(ok.success(), "copying to {}", dest.display());
@@ -90,11 +93,27 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The account named by team ID or Apple ID, or the only one when not named.
+fn choose_account(wanted: Option<&str>) -> anyhow::Result<Account> {
+    let accounts = account::list()?;
+    let names = || accounts.iter().map(|a| format!("{} ({})", a.name, a.team)).collect::<Vec<_>>().join(", ");
+    match wanted {
+        Some(w) => match accounts.iter().find(|a| a.team == w || a.name == w) {
+            Some(a) => Ok(a.clone()),
+            None => bail!("no account {w}; signed in: {}", names()),
+        },
+        None => match accounts.as_slice() {
+            [a] => Ok(a.clone()),
+            [] => bail!("no Apple Development certificate; sign in under Xcode → Settings → Accounts"),
+            _ => bail!("several accounts; pass --account with one of: {}", names()),
+        },
+    }
+}
+
 fn status(db: &Db) -> anyhow::Result<()> {
-    println!("new App IDs this week: {}/{}", db.app_ids_used()?, db::APP_ID_LIMIT);
     for t in db.targets()? {
         let expires = t.expires.map_or("never installed".into(), |e| format!("expires {}", date(e)));
-        println!("{} ({})  {}  {expires}", t.app.name, t.app.bundle_id, t.device_name);
+        println!("{} ({}, team {})  {}  {expires}", t.app.name, t.app.bundle_id, t.app.team, t.device_name);
         if let Some(e) = t.last_error {
             println!("  last error: {}", e.lines().next().unwrap_or_default());
         }

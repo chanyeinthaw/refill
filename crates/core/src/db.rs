@@ -20,6 +20,8 @@ pub struct App {
     pub ipa: String,
     /// The ID the app is signed as; starts as the IPA's own and changes if renamed.
     pub bundle_id: String,
+    /// The development team (account) the app is signed with.
+    pub team: String,
 }
 
 #[derive(Debug)]
@@ -107,6 +109,17 @@ impl Db {
                  PRAGMA user_version = 1;",
             )?;
         }
+        if version < 2 {
+            // Accounts: apps and App IDs belong to a team. Before this there was one team, in settings.
+            conn.execute_batch(
+                "ALTER TABLE apps ADD COLUMN team TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE app_ids ADD COLUMN team TEXT NOT NULL DEFAULT '';
+                 UPDATE apps SET team = COALESCE((SELECT value FROM settings WHERE key = 'team'), '');
+                 UPDATE app_ids SET team = COALESCE((SELECT value FROM settings WHERE key = 'team'), '');
+                 DELETE FROM settings WHERE key IN ('team', 'identity');
+                 PRAGMA user_version = 2;",
+            )?;
+        }
         Ok(Self(conn))
     }
 
@@ -115,25 +128,10 @@ impl Db {
         Ok(self.0.query_row("PRAGMA data_version", [], |r| r.get(0))?)
     }
 
-    pub fn setting(&self, key: &str) -> anyhow::Result<Option<String>> {
-        Ok(self
-            .0
-            .query_row("SELECT value FROM settings WHERE key = ?", [key], |r| r.get(0))
-            .optional()?)
-    }
-
-    pub fn set_setting(&self, key: &str, value: &str) -> anyhow::Result<()> {
+    pub fn add_app(&self, name: &str, ipa: &str, bundle_id: &str, team: &str) -> anyhow::Result<i64> {
         self.0.execute(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
-            [key, value],
-        )?;
-        Ok(())
-    }
-
-    pub fn add_app(&self, name: &str, ipa: &str, bundle_id: &str) -> anyhow::Result<i64> {
-        self.0.execute(
-            "INSERT INTO apps (name, ipa, bundle_id) VALUES (?, ?, ?)",
-            [name, ipa, bundle_id],
+            "INSERT INTO apps (name, ipa, bundle_id, team) VALUES (?, ?, ?, ?)",
+            [name, ipa, bundle_id, team],
         )?;
         Ok(self.0.last_insert_rowid())
     }
@@ -142,9 +140,9 @@ impl Db {
         Ok(self
             .0
             .query_row(
-                "SELECT id, name, ipa, bundle_id FROM apps WHERE bundle_id = ?",
+                "SELECT id, name, ipa, bundle_id, team FROM apps WHERE bundle_id = ?",
                 [bundle_id],
-                |r| Ok(App { id: r.get(0)?, name: r.get(1)?, ipa: r.get(2)?, bundle_id: r.get(3)? }),
+                |r| Ok(App { id: r.get(0)?, name: r.get(1)?, ipa: r.get(2)?, bundle_id: r.get(3)?, team: r.get(4)? }),
             )
             .optional()?)
     }
@@ -180,19 +178,19 @@ impl Db {
 
     pub fn targets(&self) -> anyhow::Result<Vec<Target>> {
         let mut stmt = self.0.prepare(
-            "SELECT a.id, a.name, a.ipa, a.bundle_id, t.udid, t.device_name, t.expires, t.last_error,
-                    t.last_attempt, t.phase
+            "SELECT a.id, a.name, a.ipa, a.bundle_id, a.team, t.udid, t.device_name, t.expires,
+                    t.last_error, t.last_attempt, t.phase
              FROM targets t JOIN apps a ON a.id = t.app_id ORDER BY a.name, t.udid",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(Target {
-                app: App { id: r.get(0)?, name: r.get(1)?, ipa: r.get(2)?, bundle_id: r.get(3)? },
-                udid: r.get(4)?,
-                device_name: r.get(5)?,
-                expires: r.get(6)?,
-                last_error: r.get(7)?,
-                last_attempt: r.get(8)?,
-                phase: r.get::<_, Option<String>>(9)?.as_deref().and_then(Phase::parse),
+                app: App { id: r.get(0)?, name: r.get(1)?, ipa: r.get(2)?, bundle_id: r.get(3)?, team: r.get(4)? },
+                udid: r.get(5)?,
+                device_name: r.get(6)?,
+                expires: r.get(7)?,
+                last_error: r.get(8)?,
+                last_attempt: r.get(9)?,
+                phase: r.get::<_, Option<String>>(10)?.as_deref().and_then(Phase::parse),
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -230,37 +228,36 @@ impl Db {
         Ok(())
     }
 
-    /// Errors if `bundle_id` is not yet registered and the rolling-week App ID budget is spent.
-    pub fn check_app_id(&self, bundle_id: &str) -> anyhow::Result<()> {
+    /// Errors if `bundle_id` is not yet registered and `team`'s rolling-week App ID budget is spent.
+    pub fn check_app_id(&self, team: &str, bundle_id: &str) -> anyhow::Result<()> {
         if self.known_app_id(bundle_id)? {
             return Ok(());
         }
-        let used = self.app_ids_used()?;
-        if used >= APP_ID_LIMIT {
+        if self.app_ids_used(team)? >= APP_ID_LIMIT {
             bail!("registering {bundle_id} would exceed {APP_ID_LIMIT} new App IDs this week");
         }
         Ok(())
     }
 
-    pub fn record_app_id(&self, bundle_id: &str) -> anyhow::Result<()> {
-        self.record_app_id_at(bundle_id, now())
+    pub fn record_app_id(&self, team: &str, bundle_id: &str) -> anyhow::Result<()> {
+        self.record_app_id_at(team, bundle_id, now())
     }
 
     /// Records an App ID; existing records keep their original time. Use 0 for IDs that
     /// predate Refill so they never count against the weekly budget.
-    pub fn record_app_id_at(&self, bundle_id: &str, at: i64) -> anyhow::Result<()> {
+    pub fn record_app_id_at(&self, team: &str, bundle_id: &str, at: i64) -> anyhow::Result<()> {
         self.0.execute(
-            "INSERT OR IGNORE INTO app_ids (bundle_id, registered_at) VALUES (?, ?)",
-            params![bundle_id, at],
+            "INSERT OR IGNORE INTO app_ids (bundle_id, registered_at, team) VALUES (?, ?, ?)",
+            params![bundle_id, at, team],
         )?;
         Ok(())
     }
 
-    /// New App IDs registered in the last 7 days.
-    pub fn app_ids_used(&self) -> anyhow::Result<u32> {
+    /// New App IDs `team` registered in the last 7 days.
+    pub fn app_ids_used(&self, team: &str) -> anyhow::Result<u32> {
         Ok(self.0.query_row(
-            "SELECT COUNT(*) FROM app_ids WHERE registered_at > ?",
-            [now() - WEEK],
+            "SELECT COUNT(*) FROM app_ids WHERE team = ? AND registered_at > ?",
+            params![team, now() - WEEK],
             |r| r.get(0),
         )?)
     }

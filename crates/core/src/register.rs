@@ -3,9 +3,10 @@ use crate::{data_dir, device, ipa};
 use anyhow::{Context, bail};
 use std::path::Path;
 
-/// Registers an unsigned IPA (copied into Refill's data dir so the source can move) and targets
-/// it at `devices`. Re-adding the same bundle ID only adds devices. Returns the app's name.
-pub fn register(db: &Db, source: &Path, devices: &[String]) -> anyhow::Result<String> {
+/// Registers an unsigned IPA (copied into Refill's data dir so the source can move), signed by
+/// `team`, and targets it at `devices`. Re-adding the same bundle ID only adds devices and keeps
+/// its original team. Returns the app's name.
+pub fn register(db: &Db, source: &Path, team: &str, devices: &[String]) -> anyhow::Result<String> {
     let paired = device::list()?;
     let names = devices
         .iter()
@@ -25,7 +26,7 @@ pub fn register(db: &Db, source: &Path, devices: &[String]) -> anyhow::Result<St
             std::fs::create_dir_all(&dir)?;
             let stored = dir.join(format!("{bundle_id}.ipa"));
             std::fs::copy(source, &stored)?;
-            db.add_app(&name, &stored.to_string_lossy(), &bundle_id)?
+            db.add_app(&name, &stored.to_string_lossy(), &bundle_id, team)?
         }
     };
     for (udid, name) in devices.iter().zip(names) {

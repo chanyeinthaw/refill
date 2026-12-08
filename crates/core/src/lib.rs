@@ -1,5 +1,6 @@
 //! Refill's pipeline: provision (xcodebuild) → re-sign (codesign) → install (devicectl).
 
+pub mod account;
 pub mod db;
 pub mod device;
 pub mod ipa;
