@@ -246,18 +246,19 @@ fn settings_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     .build(k, layer)
 }
 
-/// Days left on the install, or None if it was never installed.
-fn expiry_badge(t: &Target, k: &Kit) -> Option<El> {
+/// Days left on the install as a row's trailing value, or None if it was never installed.
+/// Amber from two days out, red once expired.
+fn expiry_value(t: &Target, k: &Kit) -> Option<El> {
     let e = t.expires?;
     // Rounded to the nearest day.
-    let (label, variant) = match (e - db::now() + 43_200).div_euclid(86_400) {
-        _ if e <= db::now() => ("Expired".to_owned(), BadgeVariant::Danger),
-        0 => ("Today".to_owned(), BadgeVariant::Warning),
-        1 => ("1 day".to_owned(), BadgeVariant::Warning),
-        2 => ("2 days".to_owned(), BadgeVariant::Warning),
-        d => (format!("{d} days"), BadgeVariant::Success),
+    let (label, color) = match (e - db::now() + 43_200).div_euclid(86_400) {
+        _ if e <= db::now() => ("Expired".to_owned(), k.c.danger.fg),
+        0 => ("Expires today".to_owned(), k.c.warning.fg),
+        1 => ("1 day left".to_owned(), k.c.warning.fg),
+        2 => ("2 days left".to_owned(), k.c.warning.fg),
+        d => (format!("{d} days left"), k.c.text_strong),
     };
-    Some(Badge::new(label).variant(variant).build(k))
+    Some(text(label).font(k.ty.ui_medium).color(color))
 }
 
 /// A device error in a few words; known devicectl failures get plain names.
@@ -310,11 +311,13 @@ fn detail(t: &Target, k: &Kit) -> (String, rune::Color) {
     }
 }
 
-/// An outline of the device (phone or tablet), centred in the 36 pt column under the app's
-/// monogram so device names line up with the app name.
+/// Where a device row's text starts: row padding, glyph column, gap. Dividers start here.
+const ROW_TEXT_INSET: f32 = 14.0 + 22.0 + 12.0;
+
+/// A line outline of the device (phone or tablet) in a 22 pt column, like a row icon.
 fn device_glyph(kind: &str, k: &Kit) -> El {
-    let (w, h) = if kind == "iPad" { (16.0, 20.0) } else { (12.0, 20.0) };
-    el().size(36.0, 36.0).center().child(el().size(w, h).radius(3.0).border(1.5, k.c.icon_base))
+    let (w, h) = if kind == "iPad" { (15.0, 19.0) } else { (11.0, 19.0) };
+    el().size(22.0, 22.0).center().child(el().size(w, h).radius(3.0).border(1.5, k.c.icon_base))
 }
 
 fn device_row(s: &State, t: &Target, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -348,22 +351,14 @@ fn device_row(s: &State, t: &Target, k: &Kit, layer: &mut Vec<El>) -> El {
         .separator()
         .item(uninstall)
         .build(k, layer);
-    let mut r = row().key(key.clone()).w_full().min_h(52.0).px(2.0).py(6.0).gap(12.0).center_y().radius(10.0)
-        .hover_fill(k.c.layer_01)
+    let mut r = row().key(key.clone()).w_full().min_h(56.0).pl(14.0).pr(8.0).py(8.0).gap(12.0).center_y()
         .child(device_glyph(&t.device_kind, k))
         .child(info)
         .child(spacer());
-    if let Some(badge) = expiry_badge(t, k).filter(|_| !t.uninstall && !t.missing) {
-        r = r.child(badge);
+    if let Some(value) = expiry_value(t, k).filter(|_| !t.uninstall && !t.missing) {
+        r = r.child(value);
     }
     r.child(actions)
-}
-
-/// A square with the app's initial, standing in for its icon.
-fn monogram(name: &str, k: &Kit) -> El {
-    let initial = name.chars().next().unwrap_or('?').to_uppercase().to_string();
-    el().size(36.0, 36.0).radius(9.0).center().fill(k.c.layer_03)
-        .child(text(initial).font(k.ty.ui_medium).color(k.c.text_strong))
 }
 
 fn app_card(s: &State, targets: &[&Target], k: &Kit, layer: &mut Vec<El>) -> El {
@@ -395,24 +390,22 @@ fn app_card(s: &State, targets: &[&Target], k: &Kit, layer: &mut Vec<El>) -> El 
             confirm_uninstall(s, app_id, None, uninstall_all.clone())
         }))
         .build(k, layer);
-    let header = row().gap(12.0).center_y()
-        .child(monogram(&app.name, k))
-        .child(col().gap(1.0).shrink()
-            .child(text(app.name.clone()).font(k.ty.ui_medium).color(k.c.text_strong).truncate())
-            .child(text(subtitle).font(k.ty.small).color(k.c.text_weak).truncate()))
+    // As in macOS settings: a plain section label above a lightly bordered card of rows, with
+    // faint dividers that start at the row text.
+    let label = row().w_full().gap(8.0).center_y().pl(4.0)
+        .child(text(app.name.clone()).font(k.ty.ui_medium).color(k.c.text_strong))
+        .child(text(subtitle).font(k.ty.small).color(k.c.text_weak).truncate())
         .child(spacer())
         .child(actions);
-    // A white card raised off the gray window by a soft shadow: no borders or divider lines.
-    // Spacing separates the header from the devices, and each device row from the next.
-    let mut devices = col().w_full().gap(2.0);
-    for t in targets {
-        devices = devices.child(device_row(s, t, k, layer));
+    let mut card = col().w_full().radius(12.0).fill(k.c.surface_raised).border(1.0, k.c.border_weak.alpha(0.7))
+        .shadow(1.0, 2.0, rune::oklcha(0.0, 0.0, 0.0, 0.03));
+    for (i, t) in targets.iter().enumerate() {
+        if i > 0 {
+            card = card.child(el().h(1.0).ml(ROW_TEXT_INSET).mr(14.0).fill(k.c.border_weak.alpha(0.5)));
+        }
+        card = card.child(device_row(s, t, k, layer));
     }
-    col().key(key).w_full().gap(8.0).padding(12.0).radius(14.0).fill(k.c.surface_raised)
-        .shadow(1.0, 3.0, rune::oklcha(0.0, 0.0, 0.0, 0.05))
-        .shadow(4.0, 16.0, rune::oklcha(0.0, 0.0, 0.0, 0.07))
-        .child(header.px(2.0).pt(2.0))
-        .child(devices)
+    col().key(key).w_full().gap(8.0).child(label).child(card)
 }
 
 /// A selectable list row: leading glyph, title and detail, a check when selected.
@@ -571,7 +564,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     trailing = trailing.child(settings_menu(s, k, &mut layer));
     let toolbar = Toolbar::new().title("Refill").trailing(trailing);
 
-    let mut body = col().key("body").w_full().gap(12.0).px(16.0).pt(4.0).pb(16.0);
+    let mut body = col().key("body").w_full().gap(20.0).px(16.0).pt(4.0).pb(16.0);
     if let Some(e) = &s.error {
         body = body.child(row().w_full().gap(8.0).padding(10.0).radius(8.0).fill(k.c.danger.bg)
             .child(text(e.clone()).font(k.ty.small).color(k.c.danger.fg).shrink())
@@ -599,7 +592,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     } else {
         col().key("scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body)
     };
-    let mut root = col().w_full().h_full().fill(k.c.layer_02).child(toolbar.build(k)).child(content);
+    let mut root = col().w_full().h_full().fill(k.c.bg_base).child(toolbar.build(k)).child(content);
     for overlay in layer {
         root = root.child(overlay);
     }
