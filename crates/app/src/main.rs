@@ -13,8 +13,7 @@ use rune::{
     text,
 };
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Checkbox, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
-    RadioGroup, RadioItem, Toolbar,
+    Badge, BadgeVariant, Button, ButtonVariant, Dialog, IconButton, IconButtonVariant, Kit, Menu, MenuItem, State as Look, Toolbar,
 };
 use rune_theme_opencode::icons;
 use std::path::PathBuf;
@@ -55,8 +54,8 @@ enum AddTo {
 /// The add card: a target app and the devices chosen for it.
 struct Pending {
     to: AddTo,
-    /// Paired devices as (UDID, name); None while listing.
-    devices: Option<Vec<(String, String)>>,
+    /// Paired devices; None while listing.
+    devices: Option<Vec<device::Device>>,
     chosen: Vec<String>,
 }
 
@@ -137,7 +136,6 @@ fn start_adding(s: &mut State, to: AddTo) {
     std::thread::spawn(move || {
         match device::list() {
             Ok(list) => {
-                let list: Vec<_> = list.into_iter().map(|d| (d.udid, d.name)).collect();
                 handle.update(move |s, _| {
                     if let Some(p) = &mut s.pending {
                         p.devices = Some(list);
@@ -165,21 +163,18 @@ fn pick_ipa(_: &mut State, tx: &mut Tx) {
 /// new targets up on its next tick.
 fn confirm_add(s: &mut State) {
     let Some(p) = s.pending.take() else { return };
-    let names: Vec<(String, String)> = p
-        .devices
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(udid, _)| p.chosen.contains(udid))
-        .collect();
+    let chosen: Vec<device::Device> =
+        p.devices.unwrap_or_default().into_iter().filter(|d| p.chosen.contains(&d.udid)).collect();
     s.adding = true;
     let handle = s.handle.clone();
     std::thread::spawn(move || {
         let result = Db::open(&refresh::db_path()).and_then(|db| match p.to {
             AddTo::New { ipa, team: Some(team) } => register::register(&db, &ipa, &team, &p.chosen).map(drop),
             AddTo::New { team: None, .. } => Ok(()),
-            AddTo::Existing { app_id, .. } => {
-                names.iter().try_for_each(|(udid, name)| db.add_target(app_id, udid, name))
-            }
+            AddTo::Existing { app_id, .. } => chosen.iter().try_for_each(|d| {
+                db.add_target(app_id, &d.udid, &d.name)?;
+                db.update_device(&d.udid, &d.name, &d.kind)
+            }),
         });
         handle.update(|s, _| s.adding = false);
         report(&handle, result);
@@ -365,7 +360,7 @@ fn app_card(s: &State, targets: &[&Target], k: &Kit, layer: &mut Vec<El>) -> El 
     let name = app.name.clone();
     let actions = menu(s, &key, menu_button(s, &key, &icons::OUTLINE_DOTS, &format!("{} actions", app.name), k))
         .min_width(200.0)
-        .item(MenuItem::new("Add device…").on_select(move |s: &mut State| {
+        .item(MenuItem::new("Add device…").key("add-device").on_select(move |s: &mut State| {
             start_adding(s, AddTo::Existing { app_id, name: name.clone() })
         }))
         .item(MenuItem::new("Remove from Refill").danger(true).on_select(move |s: &mut State| {
@@ -394,72 +389,116 @@ fn app_card(s: &State, targets: &[&Target], k: &Kit, layer: &mut Vec<El>) -> El 
     card
 }
 
-fn add_card(s: &State, p: &Pending, k: &Kit) -> El {
+/// A selectable list row: leading glyph, title and detail, a check when selected. Rows that
+/// can't be chosen are dimmed and inert.
+fn choice_row(key: String, lead: El, title: &str, detail: &str, selected: bool, k: &Kit) -> El {
+    let check = if selected {
+        el().size(20.0, 20.0).radius(10.0).center().fill(k.c.bg_contrast)
+            .child(rune::icon(&icons::CHECK, 12.0).color(k.c.text_contrast))
+    } else {
+        el().size(20.0, 20.0).radius(10.0).border(1.5, k.c.border_base)
+    };
+    let r = row().key(key).w_full().min_h(52.0).px(8.0).py(6.0).gap(12.0).center_y().radius(8.0)
+        .hover_fill(k.c.layer_02);
+    let r = if selected { r.fill(k.c.layer_02) } else { r };
+    r
+        .child(lead)
+        .child(col().gap(1.0).shrink()
+            .child(text(title.to_owned()).font(k.ty.ui_medium).color(k.c.text_strong).truncate())
+            .child(text(detail.to_owned()).font(k.ty.small).color(k.c.text_weak).truncate()))
+        .child(spacer())
+        .child(check)
+}
+
+fn section_label(label: &str, k: &Kit) -> El {
+    text(label.to_owned()).font(k.ty.small_medium).color(k.c.text_weak).px(8.0).pt(4.0)
+}
+
+/// The add dialog: pick devices (and, for a new IPA with several accounts, the account).
+fn add_dialog(s: &State, p: &Pending, k: &Kit, layer: &mut Vec<El>) {
     let (title, existing) = match &p.to {
         AddTo::New { ipa, .. } => {
-            (ipa.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()), None)
+            let name = ipa.file_stem().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            (format!("Add {name}"), None)
         }
-        AddTo::Existing { app_id, name } => (name.clone(), Some(*app_id)),
+        AddTo::Existing { app_id, name } => (format!("Add {name} to a device"), Some(*app_id)),
     };
-    let mut body = col().gap(8.0);
+    let mut body = col().w_full().gap(2.0).px(8.0).py(4.0);
+
     if let (AddTo::New { team, .. }, true) = (&p.to, s.snap.accounts.len() > 1) {
-        let mut group = RadioGroup::new().label("Account");
+        body = body.child(section_label("Account", k));
         for (a, used) in &s.snap.accounts {
             let choice = a.team.clone();
-            group = group.item(
-                RadioItem::new(a.name.clone(), team.as_deref() == Some(a.team.as_str()))
-                    .description(format!("{used}/{} App IDs this week", db::APP_ID_LIMIT))
-                    .on_select(move |s: &mut State| {
+            let selected = team.as_deref() == Some(a.team.as_str());
+            let lead = el().size(36.0, 36.0).center().child(rune::icon(&icons::SERVER, 18.0).color(k.c.icon_base));
+            body = body.child(
+                choice_row(format!("acct-{}", a.team), lead, &a.name, &format!("{used}/{} App IDs this week", db::APP_ID_LIMIT), selected, k)
+                    .on_press(move |s: &mut State| {
                         if let Some(Pending { to: AddTo::New { team, .. }, .. }) = &mut s.pending {
                             *team = Some(choice.clone());
                         }
                     }),
             );
         }
-        body = body.child(group.build(k)).child(el().h(4.0));
+        body = body.child(el().h(8.0)).child(section_label("Devices", k));
     }
+
     match &p.devices {
-        None => body = body.child(text("Finding devices").font(k.ty.small).color(k.c.text_weak)),
+        None => body = body.child(text("Finding devices…").font(k.ty.ui).color(k.c.text_weak).padding(8.0)),
         Some(devices) => {
             // Devices the app is already kept on aren't offered again.
             let kept = |udid: &str| s.snap.targets.iter().any(|t| Some(t.app.id) == existing && t.udid == udid);
-            for (udid, dev) in devices.iter().filter(|(u, _)| !kept(u)) {
-                let used = s.snap.targets.iter().filter(|t| t.udid == *udid).count() as u32;
+            let offered: Vec<_> = devices.iter().filter(|d| !kept(&d.udid)).collect();
+            if offered.is_empty() {
+                body = body.child(text("No other paired devices").font(k.ty.ui).color(k.c.text_weak).padding(8.0));
+            }
+            for d in offered {
+                let used = s.snap.targets.iter().filter(|t| t.udid == d.udid).count() as u32;
                 let full = used >= db::APPS_PER_DEVICE;
-                let udid = udid.clone();
-                let mut check = Checkbox::new(p.chosen.contains(&udid))
-                    .label(dev.clone())
-                    .description(format!("{used} of {} app slots", db::APPS_PER_DEVICE));
-                if !full {
-                    check = check.on_toggle(move |s: &mut State| {
+                let detail = if full {
+                    format!("Full · {used} of {} free apps", db::APPS_PER_DEVICE)
+                } else {
+                    format!("{used} of {} free apps", db::APPS_PER_DEVICE)
+                };
+                let selected = p.chosen.contains(&d.udid);
+                let row = choice_row(format!("dev-{}", d.udid), device_glyph(&d.kind, k), &d.name, &detail, selected, k);
+                body = body.child(if full {
+                    row.opacity(0.5)
+                } else {
+                    let udid = d.udid.clone();
+                    row.on_press(move |s: &mut State| {
                         let Some(p) = &mut s.pending else { return };
                         match p.chosen.iter().position(|u| *u == udid) {
                             Some(i) => drop(p.chosen.remove(i)),
                             None => p.chosen.push(udid.clone()),
                         }
-                    });
-                }
-                body = body.child(check.build(k));
+                    })
+                });
             }
         }
     }
+
     let ready = !p.chosen.is_empty() && !matches!(p.to, AddTo::New { team: None, .. });
-    let add = Button::new("Add").variant(ButtonVariant::Contrast);
-    let add = if ready { add.on_press(confirm_add) } else { add };
-    col().key("add").w_full().gap(14.0).padding(14.0).radius(12.0)
-        .fill(k.c.surface_raised).border(1.0, k.c.border_weak)
-        .child(row().gap(12.0).center_y()
-            .child(match existing {
-                Some(_) => monogram(&title, k),
-                None => el().size(36.0, 36.0).radius(9.0).center().fill(k.c.layer_03)
-                    .child(text("+").font(k.ty.ui_medium).color(k.c.text_weak)),
-            })
-            .child(text(title).font(k.ty.ui_medium).color(k.c.text_strong).truncate()))
+    let label = match p.chosen.len() {
+        0 | 1 => "Add".to_owned(),
+        n => format!("Add to {n} devices"),
+    };
+    let add = Button::new(label).variant(ButtonVariant::Contrast);
+    let add = if ready { add.on_press(confirm_add) } else { add.state(Look::Disabled) };
+    let footer = row().w_full().gap(8.0)
+        .child(spacer())
+        .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.pending = None).build(k))
+        .child(add.build(k));
+    Dialog::new("add", title)
+        .open(true)
+        .modal(true)
+        .width(400.0)
+        .fit()
+        .click_outside(true)
         .child(body)
-        .child(row().gap(8.0)
-            .child(spacer())
-            .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.pending = None).build(k))
-            .child(add.build(k)))
+        .footer(footer)
+        .on_close(|s: &mut State| s.pending = None)
+        .build(k, layer);
 }
 
 fn empty(s: &State, k: &Kit) -> El {
@@ -504,7 +543,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 .on_press(|s: &mut State| s.error = None).build(k)));
     }
     if let Some(p) = &s.pending {
-        body = body.child(add_card(s, p, k));
+        add_dialog(s, p, k, &mut layer);
     }
     let mut rest = s.snap.targets.iter().peekable();
     while let Some(first) = rest.next() {
@@ -515,7 +554,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         body = body.child(app_card(s, &group, k, &mut layer));
     }
 
-    let content = if s.snap.targets.is_empty() && s.pending.is_none() {
+    let content = if s.snap.targets.is_empty() {
         empty(s, k)
     } else {
         col().key("scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body)

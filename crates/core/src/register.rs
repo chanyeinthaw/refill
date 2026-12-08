@@ -8,10 +8,10 @@ use std::path::Path;
 /// its original team. Returns the app's name.
 pub fn register(db: &Db, source: &Path, team: &str, devices: &[String]) -> anyhow::Result<String> {
     let paired = device::list()?;
-    let names = devices
+    let chosen = devices
         .iter()
         .map(|udid| match paired.iter().find(|d| d.udid == *udid) {
-            Some(d) => Ok(d.name.as_str()),
+            Some(d) => Ok(d),
             None => bail!("{udid} is not a paired device"),
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -29,8 +29,9 @@ pub fn register(db: &Db, source: &Path, team: &str, devices: &[String]) -> anyho
             db.add_app(&name, &stored.to_string_lossy(), &bundle_id, team)?
         }
     };
-    for (udid, name) in devices.iter().zip(names) {
-        db.add_target(app_id, udid, name)?;
+    for d in chosen {
+        db.add_target(app_id, &d.udid, &d.name)?;
+        db.update_device(&d.udid, &d.name, &d.kind)?;
     }
     Ok(name)
 }
