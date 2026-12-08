@@ -14,6 +14,8 @@ use std::time::Duration;
 pub const REFRESH_WITHIN: Duration = Duration::from_secs(3 * 24 * 3600);
 /// Wait this long before retrying a target that failed (usually an unreachable device).
 pub const RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
+/// How often the agent checks devices for apps the user deleted.
+const CHECK_INSTALLED: Duration = Duration::from_secs(10 * 60);
 /// How often the agent checks for due targets. Checking is a DB read; devices are only
 /// listed when something is due.
 const TICK: Duration = Duration::from_secs(3);
@@ -34,7 +36,7 @@ pub fn is_due(t: &Target, now: i64) -> bool {
     let backing_off = t.last_error.is_some()
         && t.last_attempt.is_some_and(|a| a > now - RETRY_AFTER.as_secs() as i64);
     let expiring = t.expires.is_none_or(|e| e < now + REFRESH_WITHIN.as_secs() as i64);
-    (t.uninstall || expiring) && !backing_off
+    (t.uninstall || (expiring && !t.missing)) && !backing_off
 }
 
 pub fn signer<'a>(account: &'a account::Account, template: &'a Path) -> Signer<'a> {
@@ -64,6 +66,15 @@ pub fn run(db: &Db, force: bool) -> anyhow::Result<Vec<Outcome>> {
                 db.record_install(t.app.id, &t.udid, Err(&format!("{e:#}")))?;
                 outcomes.push(Outcome { app: t.app.name, device: t.device_name, result: Err(e) });
             }
+            continue;
+        }
+        // A scheduled refresh of an installed app first checks it's still there, so an app the
+        // user deleted since the last check isn't put back. "Reinstall now" skips this.
+        if t.expires.is_some() && !t.force
+            && let Ok(installed) = device::installed_apps(&t.udid)
+            && !installed.contains(&t.app.bundle_id)
+        {
+            db.set_missing(t.app.id, &t.udid, true)?;
             continue;
         }
         let result = match accounts.iter().find(|a| a.team == t.app.team) {
@@ -96,10 +107,31 @@ fn refresh_one(db: &Db, signer: &Signer, t: &Target) -> anyhow::Result<i64> {
     Ok(db::unix(signed.expires))
 }
 
-/// Uninstalls one target (skipping the device if it was never installed) and forgets it,
+/// Marks installed targets whose app is no longer on the device (the user deleted it), and
+/// clears the mark when it's back. Devices that can't be reached are skipped.
+pub fn check_installed(db: &Db) -> anyhow::Result<()> {
+    let targets: Vec<Target> = db
+        .targets()?
+        .into_iter()
+        .filter(|t| t.expires.is_some() && t.phase.is_none() && !t.uninstall)
+        .collect();
+    let mut udids: Vec<&str> = targets.iter().map(|t| t.udid.as_str()).collect();
+    udids.sort_unstable();
+    udids.dedup();
+    for udid in udids {
+        let Ok(installed) = device::installed_apps(udid) else { continue };
+        for t in targets.iter().filter(|t| t.udid == udid) {
+            db.set_missing(t.app.id, udid, !installed.contains(&t.app.bundle_id))?;
+        }
+    }
+    Ok(())
+}
+
+/// Uninstalls one target (skipping the device if the app was never installed or is already
+/// gone) and forgets it,
 /// along with the app if this was its last device.
 fn uninstall_one(db: &Db, t: &Target) -> anyhow::Result<()> {
-    if t.expires.is_some() {
+    if t.expires.is_some() && !t.missing {
         db.set_phase(t.app.id, &t.udid, Phase::Uninstalling)?;
         device::uninstall(&t.udid, &t.app.bundle_id)?;
     }
@@ -118,8 +150,9 @@ pub fn check_app_id(db: &Db, team: &str, id: &str) -> anyhow::Result<()> {
     db.check_app_id(team, id)
 }
 
-/// Runs forever: waits for the agent lock (one worker across the LaunchAgent and open app
-/// windows), then refreshes due targets every [`TICK`]. Errors are logged, never fatal.
+/// Runs forever: waits for the agent lock (one worker across running copies of Refill), then
+/// refreshes due targets every [`TICK`] and checks for apps deleted on devices every
+/// [`CHECK_INSTALLED`]. Errors are logged, never fatal.
 pub fn agent(log: impl Fn(&str)) -> ! {
     let lock = loop {
         match try_lock() {
@@ -137,7 +170,14 @@ pub fn agent(log: impl Fn(&str)) -> ! {
         }
         std::thread::sleep(Duration::from_secs(30));
     };
+    let mut checked: Option<std::time::Instant> = None;
     loop {
+        if checked.is_none_or(|t| t.elapsed() >= CHECK_INSTALLED) {
+            if let Err(e) = check_installed(&db) {
+                log(&format!("checking installed apps: {e:#}"));
+            }
+            checked = Some(std::time::Instant::now());
+        }
         match run(&db, false) {
             Ok(outcomes) => {
                 for o in outcomes {

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="190 150 680 680">
+  <!-- Menu bar icon: the app icon's glyph, heavier for 18 pt. Black on transparent; macOS
+       tints it as a template image. Regenerate assets/tray.png (36 px, 18 pt @2x) with
+       `rsvg-convert -w 36 -h 36 assets/tray.svg -o assets/tray.png`. -->
+  <g fill="none" stroke="#000" stroke-linejoin="round">
+    <path d="M 753.5 447.3 A 250 250 0 1 1 576.7 270.5" stroke-width="76"/>
+    <rect x="437" y="387" width="150" height="250" rx="40" stroke-width="38"/>
+  </g>
+  <path fill="#000" stroke="#000" stroke-width="20" stroke-linejoin="round"
+        d="M 690 301 L 586.4 185.5 L 542 350 Z"/>
+</svg>

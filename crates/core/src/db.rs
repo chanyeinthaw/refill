@@ -42,6 +42,9 @@ pub struct Target {
     pub force: bool,
     /// Uninstall from the device on the next tick, then forget the target.
     pub uninstall: bool,
+    /// The app was installed but is gone from the device: the user deleted it. Not refreshed
+    /// until "Reinstall now".
+    pub missing: bool,
 }
 
 /// A step of a refresh in progress, shown live in the UI.
@@ -147,6 +150,12 @@ impl Db {
                  PRAGMA user_version = 5;",
             )?;
         }
+        if version < 6 {
+            conn.execute_batch(
+                "ALTER TABLE targets ADD COLUMN missing INTEGER NOT NULL DEFAULT 0;
+                 PRAGMA user_version = 6;",
+            )?;
+        }
         Ok(Self(conn))
     }
 
@@ -191,6 +200,15 @@ impl Db {
         self.0.execute(
             "UPDATE targets SET uninstall = 1, force = 0 WHERE app_id = ?1 AND (?2 IS NULL OR udid = ?2)",
             params![app_id, udid],
+        )?;
+        Ok(())
+    }
+
+    /// Records whether an installed app was found deleted from its device.
+    pub fn set_missing(&self, app_id: i64, udid: &str, missing: bool) -> anyhow::Result<()> {
+        self.0.execute(
+            "UPDATE targets SET missing = ? WHERE app_id = ? AND udid = ? AND missing != ?1",
+            params![missing, app_id, udid],
         )?;
         Ok(())
     }
@@ -244,7 +262,7 @@ impl Db {
     pub fn targets(&self) -> anyhow::Result<Vec<Target>> {
         let mut stmt = self.0.prepare(
             "SELECT a.id, a.name, a.ipa, a.bundle_id, a.team, t.udid, t.device_name, t.expires,
-                    t.last_error, t.last_attempt, t.phase, t.force, t.device_kind, t.uninstall
+                    t.last_error, t.last_attempt, t.phase, t.force, t.device_kind, t.uninstall, t.missing
              FROM targets t JOIN apps a ON a.id = t.app_id ORDER BY a.name, t.udid",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -259,6 +277,7 @@ impl Db {
                 force: r.get(11)?,
                 device_kind: r.get(12)?,
                 uninstall: r.get(13)?,
+                missing: r.get(14)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -290,7 +309,7 @@ impl Db {
         )?;
         self.0.execute(
             "UPDATE targets SET expires = COALESCE(?3, expires), last_error = ?4, last_attempt = ?5,
-                    phase = NULL, force = 0
+                    phase = NULL, force = 0, missing = missing AND ?3 IS NULL
              WHERE app_id = ?1 AND udid = ?2",
             params![app_id, udid, expires, error, now()],
         )?;

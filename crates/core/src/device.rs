@@ -73,6 +73,29 @@ pub fn list() -> anyhow::Result<Vec<Device>> {
         .collect())
 }
 
+/// Bundle IDs of the user apps installed on the device. Fails if the device isn't reachable.
+pub fn installed_apps(udid: &str) -> anyhow::Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Output {
+        result: Apps,
+    }
+    #[derive(Deserialize)]
+    struct Apps {
+        apps: Vec<App>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct App {
+        bundle_identifier: String,
+    }
+    let out = tempfile::NamedTempFile::new()?;
+    run(Command::new("/usr/bin/xcrun")
+        .args(["devicectl", "device", "info", "apps", "--quiet", "--device", udid, "--json-output"])
+        .arg(out.path()))?;
+    let parsed: Output = serde_json::from_slice(&std::fs::read(out.path())?)?;
+    Ok(parsed.result.apps.into_iter().map(|a| a.bundle_identifier).collect())
+}
+
 /// Removes an app, and its data, from the device.
 pub fn uninstall(udid: &str, bundle_id: &str) -> anyhow::Result<()> {
     run(Command::new("/usr/bin/xcrun")

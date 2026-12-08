@@ -8,8 +8,8 @@ use refill_core::account::{self, Account};
 use refill_core::db::{self, Db, Phase, Target};
 use refill_core::{device, login, refresh, register};
 use rune::{
-    App, AppHandle, AppSpec, Chrome, ColorScheme, Cx, El, FileDialogOptions, ScrollSpec, Tx, WindowOptions, col, el, row,
-    spacer,
+    App, AppHandle, AppSpec, Chrome, ColorScheme, Cx, El, FileDialogOptions, ScrollSpec, Tray, TrayEvent, TrayIcon,
+    TrayItem, TraySpec, Tx, WindowOptions, col, el, row, spacer,
     text,
 };
 use rune_kit::{
@@ -293,6 +293,7 @@ fn detail(t: &Target, k: &Kit) -> (String, rune::Color) {
         (Some(Phase::Installing), _) => ("Installing…".into(), k.c.text_accent),
         (Some(Phase::Uninstalling), _) => ("Uninstalling…".into(), k.c.danger.fg),
         (None, None) if t.uninstall => ("Waiting to uninstall".into(), k.c.text_weak),
+        _ if t.missing && !t.force => ("Deleted on device · not refreshing".into(), k.c.text_weak),
         _ if t.force => ("Waiting to reinstall".into(), k.c.text_weak),
         (None, Some(e)) => {
             let retry_at = t.last_attempt.unwrap_or_default() + refresh::RETRY_AFTER.as_secs() as i64;
@@ -350,7 +351,7 @@ fn device_row(s: &State, t: &Target, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(device_glyph(&t.device_kind, k))
         .child(info)
         .child(spacer());
-    if let Some(badge) = expiry_badge(t, k).filter(|_| !t.uninstall) {
+    if let Some(badge) = expiry_badge(t, k).filter(|_| !t.uninstall && !t.missing) {
         r = r.child(badge);
     }
     r.child(actions)
@@ -615,6 +616,20 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     root
 }
 
+/// The menu bar icon: Open Refill and Quit Refill.
+fn tray(app: AppHandle<State>) -> Result<Tray, rune::TrayError> {
+    let icon = TrayIcon::from_png(include_bytes!("../../../assets/tray.png"))?.template(true);
+    let spec = TraySpec::new("dev.refill.app", "Refill", icon)
+        .tooltip("Refill")
+        .menu(vec![TrayItem::action("open", "Open Refill"), TrayItem::Separator, TrayItem::action("quit", "Quit Refill")]);
+    Tray::new(spec, move |event| match event {
+        TrayEvent::Menu(id) if id == "quit" => app.quit(),
+        TrayEvent::Menu(id) if id == "open" => app.open(),
+        TrayEvent::Activate { .. } => app.open(),
+        _ => {}
+    })
+}
+
 fn main() {
     let spec = AppSpec {
         fonts: rune_theme_opencode::FONTS,
@@ -623,8 +638,10 @@ fn main() {
     };
     // Traffic lights (14 pt tall) centred in the 48 pt toolbar band: y = (48 - 14) / 2.
     let chrome = Chrome { full_size_content: true, traffic_lights: Some((20.0, 17.0)), drag_regions: true };
-    // Closing the window keeps refreshing; the Dock icon brings it back.
-    let mut app = App::new(spec).chrome(chrome).color_scheme(ColorScheme::Light).keep_running().release_gpu_when_closed()
+    // A menu bar app: no Dock icon and no app menu, so ⌘Q can't stop refreshing. Closing the
+    // window hides it; only Quit in the menu bar icon's menu ends the process.
+    let mut app = App::new(spec).chrome(chrome).color_scheme(ColorScheme::Light).accessory().keep_running()
+        .release_gpu_when_closed()
         .window_options(WindowOptions { resizable: false, ..Default::default() });
     if std::env::args().any(|a| a == "--hidden") {
         app = app.windowless();
@@ -632,10 +649,16 @@ fn main() {
     let handle = app.handle();
     // The agent and watcher start with the app, not the window: a `--hidden` launch has none.
     // Headless renders (`--snap`, `--script`) show the database as it is and change nothing.
+    // The tray lives until `run` returns.
+    let mut _tray = None;
     if !rune::is_headless() {
         let watcher = handle.clone();
         std::thread::spawn(move || report(&watcher, watch(watcher.clone())));
         std::thread::spawn(|| refresh::agent(|line| eprintln!("{line}")));
+        match tray(handle.clone()) {
+            Ok(t) => _tray = Some(t),
+            Err(e) => eprintln!("menu bar icon unavailable: {e}"),
+        }
     }
     app.init(move || {
         let loaded = account::list().and_then(|accounts| read(&Db::open(&refresh::db_path())?, &accounts));
