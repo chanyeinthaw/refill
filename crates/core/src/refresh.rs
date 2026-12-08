@@ -4,7 +4,7 @@
 
 use crate::db::{self, Db, Phase, Target};
 use crate::pipeline::Signer;
-use crate::{account, data_dir, device, profile};
+use crate::{account, data_dir, device, profile, template};
 use std::fs::File;
 use std::path::Path;
 use std::time::Duration;
@@ -17,8 +17,6 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
 /// How often the agent checks for due targets. Checking is a DB read; devices are only
 /// listed when something is due.
 const TICK: Duration = Duration::from_secs(3);
-/// The Xcode project built per bundle ID to make Xcode fetch profiles.
-pub const TEMPLATE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../template");
 
 /// Outcome per target, for logging.
 pub struct Outcome {
@@ -27,17 +25,21 @@ pub struct Outcome {
     pub result: anyhow::Result<()>,
 }
 
-/// Whether a target needs work: never installed or expiring soon, and not in failure backoff.
+/// Whether a target needs work: reinstall requested, or never installed or expiring soon and
+/// not in failure backoff.
 pub fn is_due(t: &Target, now: i64) -> bool {
+    if t.force {
+        return true;
+    }
     let expiring = t.expires.is_none_or(|e| e < now + REFRESH_WITHIN.as_secs() as i64);
     let backing_off = t.last_error.is_some()
         && t.last_attempt.is_some_and(|a| a > now - RETRY_AFTER.as_secs() as i64);
     expiring && !backing_off
 }
 
-pub fn signer(account: &account::Account) -> Signer<'_> {
+pub fn signer<'a>(account: &'a account::Account, template: &'a Path) -> Signer<'a> {
     Signer {
-        template: Path::new(TEMPLATE),
+        template,
         team: &account.team,
         identity: &account.identity,
         min_validity: REFRESH_WITHIN,
@@ -52,12 +54,13 @@ pub fn run(db: &Db, force: bool) -> anyhow::Result<Vec<Outcome>> {
         return Ok(Vec::new());
     }
     let accounts = account::list()?;
+    let template = template::path()?;
     let paired: Vec<String> = device::list()?.into_iter().map(|d| d.udid).collect();
 
     let mut outcomes = Vec::new();
     for t in due.into_iter().filter(|t| paired.contains(&t.udid)) {
         let result = match accounts.iter().find(|a| a.team == t.app.team) {
-            Some(a) => refresh_one(db, &signer(a), &t),
+            Some(a) => refresh_one(db, &signer(a, &template), &t),
             None => Err(anyhow::anyhow!("not signed in to team {} in Xcode", t.app.team)),
         };
         match &result {

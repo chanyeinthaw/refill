@@ -4,12 +4,14 @@ pub mod account;
 pub mod db;
 pub mod device;
 pub mod ipa;
+pub mod login;
 pub mod profile;
 pub mod pipeline;
 pub mod provision;
 pub mod refresh;
 pub mod register;
 pub mod sign;
+pub mod template;
 
 use anyhow::{Context, bail};
 use std::path::PathBuf;

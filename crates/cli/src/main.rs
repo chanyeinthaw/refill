@@ -8,7 +8,8 @@ use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 
 #[derive(Parser)]
-#[command(name = "refill", about = "Keep free-account iOS apps signed and installed")]
+/// Debugging companion to Refill.app, which is the main way to use Refill. Shares its database.
+#[command(name = "refill", about = "Inspect and drive Refill from a terminal (the app is the main interface)")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -37,10 +38,6 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// Keep refreshing due targets forever. Meant for launchd; the app runs the same loop.
-    Agent,
-    /// Install and start a LaunchAgent that runs `refill agent` at login.
-    InstallAgent,
     /// Sign an IPA for a device without recording or installing it.
     Sign {
         ipa: PathBuf,
@@ -76,11 +73,10 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::Status => status(&db)?,
         Cmd::Refresh { force } => refresh_once(&db, force)?,
-        Cmd::Agent => refresh::agent(|line| eprintln!("{line}")),
-        Cmd::InstallAgent => install_agent()?,
         Cmd::Sign { ipa, account, device, out } => {
             let account = choose_account(account.as_deref())?;
-            let signer = refresh::signer(&account);
+            let template = refill_core::template::path()?;
+            let signer = refresh::signer(&account, &template);
             let team = &account.team;
             let app_id = ipa::Unpacked::extract(&ipa)?.bundles()?.0.bundle_id;
             let signed = signer.sign(&ipa, &device, &app_id, &|id| refresh::check_app_id(&db, team, id))?;
@@ -131,37 +127,6 @@ fn refresh_once(db: &Db, force: bool) -> anyhow::Result<()> {
             Err(e) => eprintln!("{} on {}: {e:#}", o.app, o.device),
         }
     }
-    Ok(())
-}
-
-const AGENT_LABEL: &str = "dev.refill.agent";
-
-/// Writes `~/Library/LaunchAgents/dev.refill.agent.plist` for this binary and (re)loads it.
-/// A LaunchAgent, not a daemon: xcodebuild needs the user's Xcode account and keychain.
-fn install_agent() -> anyhow::Result<()> {
-    let exe = std::env::current_exe()?;
-    let home = std::env::var("HOME")?;
-    let log = data_dir().join("agent.log");
-    let mut plist = plist::Dictionary::new();
-    plist.insert("Label".into(), AGENT_LABEL.into());
-    plist.insert(
-        "ProgramArguments".into(),
-        plist::Value::Array(vec![exe.to_string_lossy().into_owned().into(), "agent".into()]),
-    );
-    plist.insert("RunAtLoad".into(), true.into());
-    plist.insert("KeepAlive".into(), true.into());
-    plist.insert("StandardOutPath".into(), log.to_string_lossy().into_owned().into());
-    plist.insert("StandardErrorPath".into(), log.to_string_lossy().into_owned().into());
-    let path = PathBuf::from(&home).join(format!("Library/LaunchAgents/{AGENT_LABEL}.plist"));
-    plist::to_file_xml(&path, &plist)?;
-
-    let uid = String::from_utf8(Command::new("/usr/bin/id").arg("-u").output()?.stdout)?;
-    let domain = format!("gui/{}", uid.trim());
-    // Unload a previous version; failing here just means it wasn't loaded.
-    let _ = Command::new("/bin/launchctl").args(["bootout", &format!("{domain}/{AGENT_LABEL}")]).status();
-    let ok = Command::new("/bin/launchctl").args(["bootstrap", &domain]).arg(&path).status()?;
-    anyhow::ensure!(ok.success(), "launchctl bootstrap {domain} {} failed", path.display());
-    println!("agent running; log at {}", log.display());
     Ok(())
 }
 

@@ -1,15 +1,19 @@
-//! Refill's window: registered apps, the devices they're kept on, and live refresh status.
-//! It also runs the refresh agent in-process unless the LaunchAgent already holds the lock.
+//! Refill.app: the main way to use Refill. Shows registered apps, the devices they're kept on,
+//! and live refresh status, and runs the refresh agent itself. Closing the window keeps it
+//! running; `--hidden` (used by Open at login) starts it without a window.
 
 #![forbid(unsafe_code)]
 
 use refill_core::account::{self, Account};
 use refill_core::db::{self, Db, Phase, Target};
-use refill_core::{data_dir, device, refresh, register};
-use rune::{App, AppHandle, AppSpec, Chrome, ColorScheme, Cx, El, FileDialogOptions, ScrollSpec, Tx, col, el, row, spacer, text};
+use refill_core::{data_dir, device, login, refresh, register};
+use rune::{
+    App, AppHandle, AppSpec, Chrome, ColorScheme, Cx, El, FileDialogOptions, ScrollSpec, Tx, col, el, row, spacer,
+    text,
+};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Checkbox, IconButton, IconButtonVariant, Kit, RadioGroup, RadioItem,
-    Select, Toolbar,
+    Badge, BadgeVariant, Button, ButtonVariant, Checkbox, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
+    RadioGroup, RadioItem, Toolbar,
 };
 use rune_theme_opencode::icons;
 use std::path::PathBuf;
@@ -19,8 +23,6 @@ use std::time::{Duration, Instant};
 const POLL: Duration = Duration::from_millis(500);
 /// Reload at least this often so relative times ("6 days") and accounts stay current.
 const MAX_STALE: Duration = Duration::from_secs(60);
-/// The account menu's last item.
-const ADD_ACCOUNT: &str = "Add account…";
 
 #[derive(Default)]
 struct Snapshot {
@@ -41,14 +43,20 @@ impl Snapshot {
     }
 }
 
-/// An IPA picked in the Open dialog, waiting for device selection.
+/// What the add card is adding devices to.
+enum AddTo {
+    /// A new IPA, signed with `team`.
+    New { ipa: PathBuf, team: Option<String> },
+    /// More devices for an app Refill already keeps.
+    Existing { app_id: i64, name: String },
+}
+
+/// The add card: a target app and the devices chosen for it.
 struct Pending {
-    ipa: PathBuf,
+    to: AddTo,
     /// Paired devices as (UDID, name); None while listing.
     devices: Option<Vec<(String, String)>>,
     chosen: Vec<String>,
-    /// The account to sign with.
-    team: Option<String>,
 }
 
 struct State {
@@ -56,7 +64,9 @@ struct State {
     snap: Snapshot,
     pending: Option<Pending>,
     adding: bool,
-    account_menu: bool,
+    /// Key of the open menu: "settings", "app-<id>" or "t-<id>-<udid>".
+    menu: Option<String>,
+    open_at_login: bool,
     error: Option<String>,
 }
 
@@ -98,58 +108,128 @@ fn report(handle: &AppHandle<State>, result: anyhow::Result<()>) {
     }
 }
 
-fn pick_ipa(s: &mut State, tx: &mut Tx) {
+/// Runs a database change from a handler, showing any error in the window.
+fn with_db(s: &mut State, f: impl FnOnce(&Db) -> anyhow::Result<()>) {
+    s.menu = None;
+    if let Err(e) = Db::open(&refresh::db_path()).and_then(|db| f(&db)) {
+        s.error = Some(format!("{e:#}"));
+    }
+}
+
+/// Opens the add card and lists paired devices for it off the UI thread.
+fn start_adding(s: &mut State, to: AddTo) {
     s.error = None;
+    s.menu = None;
+    s.pending = Some(Pending { to, devices: None, chosen: Vec::new() });
+    let handle = s.handle.clone();
+    std::thread::spawn(move || {
+        match device::list() {
+            Ok(list) => {
+                let list: Vec<_> = list.into_iter().map(|d| (d.udid, d.name)).collect();
+                handle.update(move |s, _| {
+                    if let Some(p) = &mut s.pending {
+                        p.devices = Some(list);
+                    }
+                });
+            }
+            Err(e) => report(&handle, Err(e)),
+        }
+    });
+}
+
+fn pick_ipa(_: &mut State, tx: &mut Tx) {
     let options = FileDialogOptions { title: "Add IPA".into(), ..Default::default() }.filter("IPA", &["ipa"]);
     tx.open_file(options, |s: &mut State, result, _| match result {
         Ok(Some(ipa)) => {
             let team = s.snap.roomiest().map(|a| a.team.clone());
-            s.pending = Some(Pending { ipa, devices: None, chosen: Vec::new(), team });
-            let handle = s.handle.clone();
-            std::thread::spawn(move || {
-                let listed = device::list().map(|l| l.into_iter().map(|d| (d.udid, d.name)).collect::<Vec<_>>());
-                match listed {
-                    Ok(list) => handle.update(move |s, _| {
-                        if let Some(p) = &mut s.pending {
-                            p.devices = Some(list);
-                        }
-                    }),
-                    Err(e) => report(&handle, Err(e)),
-                }
-            });
+            start_adding(s, AddTo::New { ipa, team });
         }
         Ok(None) => {}
         Err(e) => s.error = Some(e.to_string()),
     });
 }
 
-/// Registers the pending IPA off the UI thread (unpacking takes seconds). The agent picks the
+/// Saves the add card off the UI thread (unpacking an IPA takes seconds). The agent picks the
 /// new targets up on its next tick.
 fn confirm_add(s: &mut State) {
     let Some(p) = s.pending.take() else { return };
-    let Some(team) = p.team else { return };
+    let names: Vec<(String, String)> = p
+        .devices
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(udid, _)| p.chosen.contains(udid))
+        .collect();
     s.adding = true;
     let handle = s.handle.clone();
     std::thread::spawn(move || {
-        let result =
-            Db::open(&refresh::db_path()).and_then(|db| register::register(&db, &p.ipa, &team, &p.chosen));
+        let result = Db::open(&refresh::db_path()).and_then(|db| match p.to {
+            AddTo::New { ipa, team: Some(team) } => register::register(&db, &ipa, &team, &p.chosen).map(drop),
+            AddTo::New { team: None, .. } => Ok(()),
+            AddTo::Existing { app_id, .. } => {
+                names.iter().try_for_each(|(udid, name)| db.add_target(app_id, udid, name))
+            }
+        });
         handle.update(|s, _| s.adding = false);
-        report(&handle, result.map(drop));
+        report(&handle, result);
     });
 }
 
-fn remove_app(s: &mut State, app_id: i64) {
-    let result = Db::open(&refresh::db_path()).and_then(|db| {
-        let ipa = db.remove_app(app_id)?;
-        // Only delete IPAs Refill copied in, never a user's original.
-        if PathBuf::from(&ipa).starts_with(data_dir()) {
-            std::fs::remove_file(ipa)?;
-        }
-        Ok(())
-    });
-    if let Err(e) = result {
-        s.error = Some(format!("{e:#}"));
+/// Deletes an IPA Refill copied in after its app is removed; never a user's original.
+fn delete_stored(ipa: &str) -> anyhow::Result<()> {
+    if PathBuf::from(ipa).starts_with(data_dir()) {
+        std::fs::remove_file(ipa)?;
     }
+    Ok(())
+}
+
+fn toggle_menu(s: &mut State, key: &str) {
+    s.menu = if s.menu.as_deref() == Some(key) { None } else { Some(key.to_owned()) };
+}
+
+fn set_open_at_login(s: &mut State) {
+    s.menu = None;
+    let want = !s.open_at_login;
+    match std::env::current_exe().map_err(anyhow::Error::from).and_then(|exe| login::set(want, &exe)) {
+        Ok(()) => s.open_at_login = want,
+        Err(e) => s.error = Some(format!("{e:#}")),
+    }
+}
+
+/// Accounts are added in Xcode → Settings → Accounts; Refill picks them up within a minute.
+fn open_xcode() {
+    let _ = std::process::Command::new("/usr/bin/open").args(["-a", "Xcode"]).spawn();
+}
+
+/// A "⋯" or gear button that opens the menu keyed `key`.
+fn menu_button(s: &State, key: &str, icon: &'static rune::Icon, label: &str, k: &Kit) -> El {
+    let key_owned = key.to_owned();
+    IconButton::new(icon)
+        .variant(IconButtonVariant::GhostMuted)
+        .label(label)
+        .expanded(s.menu.as_deref() == Some(key))
+        .on_press(move |s: &mut State| toggle_menu(s, &key_owned))
+        .build(k)
+}
+
+fn menu(s: &State, key: &str, trigger: El) -> Menu {
+    Menu::new(key).trigger(trigger).open(s.menu.as_deref() == Some(key)).on_close(|s: &mut State| s.menu = None)
+}
+
+/// The toolbar's gear menu: accounts with their App IDs this week, Add account, Open at login.
+fn settings_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let mut m = menu(s, "settings", menu_button(s, "settings", &icons::SETTINGS_GEAR, "Settings", k))
+        .group_label("Accounts")
+        .min_width(280.0);
+    for (a, used) in &s.snap.accounts {
+        m = m.item(MenuItem::new(a.name.clone()).badge(format!("{used}/{}", db::APP_ID_LIMIT)));
+    }
+    m.item(MenuItem::new("Add account…").on_select(|s: &mut State| {
+        s.menu = None;
+        open_xcode();
+    }))
+    .separator()
+    .item(MenuItem::new("Open at login").checked(s.open_at_login).on_select(set_open_at_login))
+    .build(k, layer)
 }
 
 /// The status badge for one app on one device.
@@ -157,6 +237,7 @@ fn status(t: &Target, k: &Kit) -> El {
     let (label, variant) = match (t.phase, t.expires) {
         (Some(Phase::Signing), _) => ("Signing".to_owned(), BadgeVariant::Accent),
         (Some(Phase::Installing), _) => ("Installing".to_owned(), BadgeVariant::Accent),
+        _ if t.force => ("Queued".to_owned(), BadgeVariant::Subtle),
         (None, None) if t.last_error.is_some() => {
             let retry_at = t.last_attempt.unwrap_or_default() + refresh::RETRY_AFTER.as_secs() as i64;
             let mins = (retry_at - db::now() + 59) / 60;
@@ -179,7 +260,7 @@ fn status(t: &Target, k: &Kit) -> El {
     Badge::new(label).variant(variant).build(k)
 }
 
-fn device_row(t: &Target, k: &Kit) -> El {
+fn device_row(s: &State, t: &Target, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut info = col().gap(2.0).shrink()
         .child(text(t.device_name.clone()).font(k.ty.ui).color(k.c.text_base).truncate());
     if let (Some(e), None) = (&t.last_error, t.phase) {
@@ -187,10 +268,29 @@ fn device_row(t: &Target, k: &Kit) -> El {
         let line = ["ERROR:", "error:"].iter().fold(line, |l, p| l.strip_prefix(p).unwrap_or(l)).trim().to_owned();
         info = info.child(text(line).font(k.ty.small).color(k.c.danger.fg).truncate());
     }
-    row().key(format!("t-{}-{}", t.app.id, t.udid)).w_full().min_h(44.0).py(8.0).gap(12.0).center_y()
+    let key = format!("t-{}-{}", t.app.id, t.udid);
+    let (app_id, udid) = (t.app.id, t.udid.clone());
+    let udid2 = udid.clone();
+    let busy = t.phase.is_some() || t.force;
+    let mut reinstall = MenuItem::new("Reinstall now");
+    if !busy {
+        reinstall = reinstall.on_select(move |s: &mut State| with_db(s, |db| db.request_reinstall(app_id, &udid)));
+    }
+    let actions = menu(s, &key, menu_button(s, &key, &icons::OUTLINE_DOTS, &format!("{} actions", t.device_name), k))
+        .min_width(200.0)
+        .item(reinstall)
+        .item(MenuItem::new("Stop refreshing").danger(true).on_select(move |s: &mut State| {
+            with_db(s, |db| match db.remove_target(app_id, &udid2)? {
+                Some(ipa) => delete_stored(&ipa),
+                None => Ok(()),
+            })
+        }))
+        .build(k, layer);
+    row().key(key.clone()).w_full().min_h(44.0).py(6.0).gap(8.0).center_y()
         .child(info)
         .child(spacer())
         .child(status(t, k))
+        .child(actions)
 }
 
 /// A square with the app's initial, standing in for its icon.
@@ -200,7 +300,7 @@ fn monogram(name: &str, k: &Kit) -> El {
         .child(text(initial).font(k.ty.ui_medium).color(k.c.text_strong))
 }
 
-fn app_card(s: &State, targets: &[&Target], k: &Kit) -> El {
+fn app_card(s: &State, targets: &[&Target], k: &Kit, layer: &mut Vec<El>) -> El {
     let app = &targets[0].app;
     let app_id = app.id;
     let subtitle = if s.snap.accounts.len() > 1 {
@@ -208,42 +308,55 @@ fn app_card(s: &State, targets: &[&Target], k: &Kit) -> El {
     } else {
         app.bundle_id.clone()
     };
+    let key = format!("app-{app_id}");
+    let name = app.name.clone();
+    let actions = menu(s, &key, menu_button(s, &key, &icons::OUTLINE_DOTS, &format!("{} actions", app.name), k))
+        .min_width(200.0)
+        .item(MenuItem::new("Add device…").on_select(move |s: &mut State| {
+            start_adding(s, AddTo::Existing { app_id, name: name.clone() })
+        }))
+        .item(MenuItem::new("Remove from Refill").danger(true).on_select(move |s: &mut State| {
+            with_db(s, |db| delete_stored(&db.remove_app(app_id)?))
+        }))
+        .build(k, layer);
     let header = row().gap(12.0).center_y()
         .child(monogram(&app.name, k))
         .child(col().gap(1.0).shrink()
             .child(text(app.name.clone()).font(k.ty.ui_medium).color(k.c.text_strong).truncate())
             .child(text(subtitle).font(k.ty.small).color(k.c.text_weak).truncate()))
         .child(spacer())
-        .child(IconButton::new(&icons::TRASH).variant(IconButtonVariant::GhostDanger)
-            .label(format!("Remove {} from Refill", app.name))
-            .on_press(move |s: &mut State| remove_app(s, app_id))
-            .build(k));
+        .child(actions);
     let mut devices = col().w_full();
     for (i, t) in targets.iter().enumerate() {
         if i > 0 {
             devices = devices.child(el().w_full().h(1.0).fill(k.c.border_weak));
         }
-        devices = devices.child(device_row(t, k));
+        devices = devices.child(device_row(s, t, k, layer));
     }
-    col().key(format!("app-{app_id}")).w_full().gap(8.0).px(14.0).pt(14.0).pb(6.0).radius(12.0)
+    col().key(key).w_full().gap(8.0).px(14.0).pt(14.0).pb(6.0).radius(12.0)
         .fill(k.c.surface_raised).border(1.0, k.c.border_weak)
         .child(header)
         .child(devices)
 }
 
 fn add_card(s: &State, p: &Pending, k: &Kit) -> El {
-    let name = p.ipa.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let (title, existing) = match &p.to {
+        AddTo::New { ipa, .. } => {
+            (ipa.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()), None)
+        }
+        AddTo::Existing { app_id, name } => (name.clone(), Some(*app_id)),
+    };
     let mut body = col().gap(8.0);
-    if s.snap.accounts.len() > 1 {
+    if let (AddTo::New { team, .. }, true) = (&p.to, s.snap.accounts.len() > 1) {
         let mut group = RadioGroup::new().label("Account");
         for (a, used) in &s.snap.accounts {
-            let team = a.team.clone();
+            let choice = a.team.clone();
             group = group.item(
-                RadioItem::new(a.name.clone(), p.team.as_deref() == Some(a.team.as_str()))
+                RadioItem::new(a.name.clone(), team.as_deref() == Some(a.team.as_str()))
                     .description(format!("{used}/{} App IDs this week", db::APP_ID_LIMIT))
                     .on_select(move |s: &mut State| {
-                        if let Some(p) = &mut s.pending {
-                            p.team = Some(team.clone());
+                        if let Some(Pending { to: AddTo::New { team, .. }, .. }) = &mut s.pending {
+                            *team = Some(choice.clone());
                         }
                     }),
             );
@@ -253,12 +366,13 @@ fn add_card(s: &State, p: &Pending, k: &Kit) -> El {
     match &p.devices {
         None => body = body.child(text("Finding devices").font(k.ty.small).color(k.c.text_weak)),
         Some(devices) => {
-            for (udid, dev) in devices {
+            // Devices the app is already kept on aren't offered again.
+            let kept = |udid: &str| s.snap.targets.iter().any(|t| Some(t.app.id) == existing && t.udid == udid);
+            for (udid, dev) in devices.iter().filter(|(u, _)| !kept(u)) {
                 let used = s.snap.targets.iter().filter(|t| t.udid == *udid).count() as u32;
                 let full = used >= db::APPS_PER_DEVICE;
-                let chosen = p.chosen.contains(udid);
                 let udid = udid.clone();
-                let mut check = Checkbox::new(chosen)
+                let mut check = Checkbox::new(p.chosen.contains(&udid))
                     .label(dev.clone())
                     .description(format!("{used} of {} app slots", db::APPS_PER_DEVICE));
                 if !full {
@@ -274,14 +388,18 @@ fn add_card(s: &State, p: &Pending, k: &Kit) -> El {
             }
         }
     }
+    let ready = !p.chosen.is_empty() && !matches!(p.to, AddTo::New { team: None, .. });
     let add = Button::new("Add").variant(ButtonVariant::Contrast);
-    let add = if p.chosen.is_empty() || p.team.is_none() { add } else { add.on_press(confirm_add) };
+    let add = if ready { add.on_press(confirm_add) } else { add };
     col().key("add").w_full().gap(14.0).padding(14.0).radius(12.0)
         .fill(k.c.surface_raised).border(1.0, k.c.border_weak)
         .child(row().gap(12.0).center_y()
-            .child(el().size(36.0, 36.0).radius(9.0).center().fill(k.c.layer_03)
-                .child(text("+").font(k.ty.ui_medium).color(k.c.text_weak)))
-            .child(text(name).font(k.ty.ui_medium).color(k.c.text_strong).truncate()))
+            .child(match existing {
+                Some(_) => monogram(&title, k),
+                None => el().size(36.0, 36.0).radius(9.0).center().fill(k.c.layer_03)
+                    .child(text("+").font(k.ty.ui_medium).color(k.c.text_weak)),
+            })
+            .child(text(title).font(k.ty.ui_medium).color(k.c.text_strong).truncate()))
         .child(body)
         .child(row().gap(8.0)
             .child(spacer())
@@ -300,47 +418,26 @@ fn empty(s: &State, k: &Kit) -> El {
         .child(button.variant(ButtonVariant::Contrast).build(k))
 }
 
-/// Accounts are added in Xcode → Settings → Accounts; Refill picks them up within a minute.
-fn open_xcode() {
-    let _ = std::process::Command::new("/usr/bin/open").args(["-a", "Xcode"]).spawn();
-}
-
-/// The toolbar's account menu: each account with its App IDs this week, then Add account.
-fn account_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let accounts = &s.snap.accounts;
-    let mut options: Vec<String> =
-        accounts.iter().map(|(a, used)| format!("{}   {used}/{}", a.name, db::APP_ID_LIMIT)).collect();
-    options.push(ADD_ACCOUNT.to_owned());
-    let label = match accounts.as_slice() {
-        [(_, used)] => format!("{used}/{} App IDs", db::APP_ID_LIMIT),
-        _ => format!("{} accounts", accounts.len()),
-    };
-    Select::new("accounts", &options)
-        .current_label(Some(label))
-        .menu_width(340.0)
-        .open(s.account_menu)
-        .on_toggle(|s: &mut State| s.account_menu = !s.account_menu)
-        .on_close(|s: &mut State| s.account_menu = false)
-        .on_choose(|s: &mut State, choice: &str, _: &mut Tx| {
-            s.account_menu = false;
-            if choice == ADD_ACCOUNT {
-                open_xcode();
-            }
-        })
-        .build(k, layer)
-}
-
 fn view(s: &State, _: &mut Cx<State>) -> El {
     // Always light; the window's native chrome is forced light to match (see `main`).
     let k = rune_theme_opencode::kit(false);
-
     let mut layer = Vec::new();
-    let mut trailing = row().gap(8.0).center_y();
-    if !s.snap.accounts.is_empty() {
-        let add = IconButton::new(&icons::PLUS).variant(IconButtonVariant::Ghost).label("Add IPA");
-        let add = if s.adding || s.pending.is_some() { add } else { add.on_press_tx(pick_ipa) };
-        trailing = trailing.child(account_menu(s, k, &mut layer)).child(add.build(k));
+
+    let mut trailing = row().gap(4.0).center_y();
+    if let [(_, used)] = s.snap.accounts.as_slice() {
+        let full = *used >= db::APP_ID_LIMIT;
+        trailing = trailing.child(
+            Badge::new(format!("{used}/{} App IDs", db::APP_ID_LIMIT))
+                .variant(if full { BadgeVariant::Danger } else { BadgeVariant::Subtle })
+                .build(k),
+        );
     }
+    if !s.snap.accounts.is_empty() {
+        let add = IconButton::new(&icons::PLUS).variant(IconButtonVariant::GhostMuted).label("Add IPA");
+        let add = if s.adding || s.pending.is_some() { add } else { add.on_press_tx(pick_ipa) };
+        trailing = trailing.child(add.build(k));
+    }
+    trailing = trailing.child(settings_menu(s, k, &mut layer));
     let toolbar = Toolbar::new().title("Refill").trailing(trailing);
 
     let mut body = col().key("body").w_full().gap(12.0).px(16.0).pt(4.0).pb(16.0);
@@ -360,7 +457,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         while let Some(t) = rest.next_if(|t| t.app.id == first.app.id) {
             group.push(t);
         }
-        body = body.child(app_card(s, &group, k));
+        body = body.child(app_card(s, &group, k, &mut layer));
     }
 
     let content = if s.snap.targets.is_empty() && s.pending.is_none() {
@@ -382,22 +479,26 @@ fn main() {
         ..AppSpec::new("Refill", (520.0, 600.0), || unreachable!(), view)
     };
     let chrome = Chrome { full_size_content: true, traffic_lights: Some((16.0, 25.0)), drag_regions: true };
-    let app = App::new(spec).chrome(chrome).color_scheme(ColorScheme::Light);
+    // Closing the window keeps refreshing; the Dock icon brings it back.
+    let mut app = App::new(spec).chrome(chrome).color_scheme(ColorScheme::Light).keep_running().release_gpu_when_closed();
+    if std::env::args().any(|a| a == "--hidden") {
+        app = app.windowless();
+    }
     let handle = app.handle();
-    let mut started = Some(handle.clone());
+    // The agent and watcher start with the app, not the window: a `--hidden` launch has none.
+    // Headless renders (`--snap`, `--script`) show the database as it is and change nothing.
+    if !rune::is_headless() {
+        let watcher = handle.clone();
+        std::thread::spawn(move || report(&watcher, watch(watcher.clone())));
+        std::thread::spawn(|| refresh::agent(|line| eprintln!("{line}")));
+    }
     app.init(move || {
         let loaded = account::list().and_then(|accounts| read(&Db::open(&refresh::db_path())?, &accounts));
         let (snap, error) = match loaded {
             Ok(snap) => (snap, None),
             Err(e) => (Snapshot::default(), Some(format!("{e:#}"))),
         };
-        State { handle, snap, pending: None, adding: false, account_menu: false, error }
-    })
-    .on_ready(move |_| {
-        let Some(handle) = started.take() else { return };
-        let watcher = handle.clone();
-        std::thread::spawn(move || report(&watcher, watch(watcher.clone())));
-        std::thread::spawn(|| refresh::agent(|line| eprintln!("{line}")));
+        State { handle, snap, pending: None, adding: false, menu: None, open_at_login: login::enabled(), error }
     })
     .run();
 }

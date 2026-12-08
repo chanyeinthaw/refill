@@ -36,6 +36,8 @@ pub struct Target {
     pub last_attempt: Option<i64>,
     /// What the agent is doing to this target right now, if anything.
     pub phase: Option<Phase>,
+    /// Reinstall on the next tick even if not due ("Reinstall now").
+    pub force: bool,
 }
 
 /// A step of a refresh in progress, shown live in the UI.
@@ -120,6 +122,12 @@ impl Db {
                  PRAGMA user_version = 2;",
             )?;
         }
+        if version < 3 {
+            conn.execute_batch(
+                "ALTER TABLE targets ADD COLUMN force INTEGER NOT NULL DEFAULT 0;
+                 PRAGMA user_version = 3;",
+            )?;
+        }
         Ok(Self(conn))
     }
 
@@ -145,6 +153,23 @@ impl Db {
                 |r| Ok(App { id: r.get(0)?, name: r.get(1)?, ipa: r.get(2)?, bundle_id: r.get(3)?, team: r.get(4)? }),
             )
             .optional()?)
+    }
+
+    /// Asks the agent to reinstall now, skipping the due check and any retry wait.
+    pub fn request_reinstall(&self, app_id: i64, udid: &str) -> anyhow::Result<()> {
+        self.0.execute("UPDATE targets SET force = 1 WHERE app_id = ? AND udid = ?", params![app_id, udid])?;
+        Ok(())
+    }
+
+    /// Stops keeping the app on one device. Removing its last device removes the app; then
+    /// returns its stored IPA path, like [`Self::remove_app`].
+    pub fn remove_target(&self, app_id: i64, udid: &str) -> anyhow::Result<Option<String>> {
+        self.0.execute("DELETE FROM targets WHERE app_id = ? AND udid = ?", params![app_id, udid])?;
+        let left: u32 = self.0.query_row("SELECT COUNT(*) FROM targets WHERE app_id = ?", [app_id], |r| r.get(0))?;
+        if left > 0 {
+            return Ok(None);
+        }
+        self.remove_app(app_id).map(Some)
     }
 
     /// Forgets an app and its targets and history. Returns its stored IPA path.
@@ -179,7 +204,7 @@ impl Db {
     pub fn targets(&self) -> anyhow::Result<Vec<Target>> {
         let mut stmt = self.0.prepare(
             "SELECT a.id, a.name, a.ipa, a.bundle_id, a.team, t.udid, t.device_name, t.expires,
-                    t.last_error, t.last_attempt, t.phase
+                    t.last_error, t.last_attempt, t.phase, t.force
              FROM targets t JOIN apps a ON a.id = t.app_id ORDER BY a.name, t.udid",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -191,6 +216,7 @@ impl Db {
                 last_error: r.get(8)?,
                 last_attempt: r.get(9)?,
                 phase: r.get::<_, Option<String>>(10)?.as_deref().and_then(Phase::parse),
+                force: r.get(11)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -221,7 +247,8 @@ impl Db {
             params![app_id, udid, now(), error],
         )?;
         self.0.execute(
-            "UPDATE targets SET expires = COALESCE(?3, expires), last_error = ?4, last_attempt = ?5, phase = NULL
+            "UPDATE targets SET expires = COALESCE(?3, expires), last_error = ?4, last_attempt = ?5,
+                    phase = NULL, force = 0
              WHERE app_id = ?1 AND udid = ?2",
             params![app_id, udid, expires, error, now()],
         )?;
