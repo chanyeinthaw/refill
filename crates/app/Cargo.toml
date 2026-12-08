@@ -1,0 +1,14 @@
+[package]
+name = "refill-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "refill-app"
+path = "src/main.rs"
+
+[dependencies]
+refill-core.workspace = true
+anyhow.workspace = true
+rune.workspace = true
+rune-kit.workspace = true

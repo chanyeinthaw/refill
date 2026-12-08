@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+refill-core = { path = "crates/core" }
+anyhow = "1"
+plist = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+clap = { version = "4", features = ["derive"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b", default-features = false }
+
+# Rune requires its patched crates in the workspace root, at the same rev as rune itself.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b" }

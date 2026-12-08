@@ -1,0 +1,35 @@
+use crate::db::Db;
+use crate::{data_dir, device, ipa};
+use anyhow::{Context, bail};
+use std::path::Path;
+
+/// Registers an unsigned IPA (copied into Refill's data dir so the source can move) and targets
+/// it at `devices`. Re-adding the same bundle ID only adds devices. Returns the app's name.
+pub fn register(db: &Db, source: &Path, devices: &[String]) -> anyhow::Result<String> {
+    let paired = device::list()?;
+    let names = devices
+        .iter()
+        .map(|udid| match paired.iter().find(|d| d.udid == *udid) {
+            Some(d) => Ok(d.name.as_str()),
+            None => bail!("{udid} is not a paired device"),
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let unpacked = ipa::Unpacked::extract(source)?;
+    let bundle_id = unpacked.bundles()?.0.bundle_id;
+    let name = unpacked.app.file_stem().context("app has a name")?.to_string_lossy().into_owned();
+
+    let app_id = match db.app_by_bundle_id(&bundle_id)? {
+        Some(existing) => existing.id,
+        None => {
+            let dir = data_dir().join("ipas");
+            std::fs::create_dir_all(&dir)?;
+            let stored = dir.join(format!("{bundle_id}.ipa"));
+            std::fs::copy(source, &stored)?;
+            db.add_app(&name, &stored.to_string_lossy(), &bundle_id)?
+        }
+    };
+    for (udid, name) in devices.iter().zip(names) {
+        db.add_target(app_id, udid, name)?;
+    }
+    Ok(name)
+}

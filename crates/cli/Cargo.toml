@@ -1,0 +1,14 @@
+[package]
+name = "refill-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "refill"
+path = "src/main.rs"
+
+[dependencies]
+refill-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+plist.workspace = true
