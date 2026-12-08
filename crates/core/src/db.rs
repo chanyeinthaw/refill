@@ -40,6 +40,8 @@ pub struct Target {
     pub phase: Option<Phase>,
     /// Reinstall on the next tick even if not due ("Reinstall now").
     pub force: bool,
+    /// Uninstall from the device on the next tick, then forget the target.
+    pub uninstall: bool,
 }
 
 /// A step of a refresh in progress, shown live in the UI.
@@ -47,6 +49,7 @@ pub struct Target {
 pub enum Phase {
     Signing,
     Installing,
+    Uninstalling,
 }
 
 impl Phase {
@@ -54,6 +57,7 @@ impl Phase {
         match self {
             Self::Signing => "signing",
             Self::Installing => "installing",
+            Self::Uninstalling => "uninstalling",
         }
     }
 
@@ -61,6 +65,7 @@ impl Phase {
         match s {
             "signing" => Some(Self::Signing),
             "installing" => Some(Self::Installing),
+            "uninstalling" => Some(Self::Uninstalling),
             _ => None,
         }
     }
@@ -136,6 +141,12 @@ impl Db {
                  PRAGMA user_version = 4;",
             )?;
         }
+        if version < 5 {
+            conn.execute_batch(
+                "ALTER TABLE targets ADD COLUMN uninstall INTEGER NOT NULL DEFAULT 0;
+                 PRAGMA user_version = 5;",
+            )?;
+        }
         Ok(Self(conn))
     }
 
@@ -170,6 +181,16 @@ impl Db {
             "UPDATE targets SET device_name = ?2, device_kind = ?3
              WHERE udid = ?1 AND (device_name != ?2 OR device_kind != ?3)",
             params![udid, name, kind],
+        )?;
+        Ok(())
+    }
+
+    /// Asks the agent to uninstall the app from the device, then forget the target. Pass no
+    /// `udid` for every device the app is on.
+    pub fn request_uninstall(&self, app_id: i64, udid: Option<&str>) -> anyhow::Result<()> {
+        self.0.execute(
+            "UPDATE targets SET uninstall = 1, force = 0 WHERE app_id = ?1 AND (?2 IS NULL OR udid = ?2)",
+            params![app_id, udid],
         )?;
         Ok(())
     }
@@ -223,7 +244,7 @@ impl Db {
     pub fn targets(&self) -> anyhow::Result<Vec<Target>> {
         let mut stmt = self.0.prepare(
             "SELECT a.id, a.name, a.ipa, a.bundle_id, a.team, t.udid, t.device_name, t.expires,
-                    t.last_error, t.last_attempt, t.phase, t.force, t.device_kind
+                    t.last_error, t.last_attempt, t.phase, t.force, t.device_kind, t.uninstall
              FROM targets t JOIN apps a ON a.id = t.app_id ORDER BY a.name, t.udid",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -237,6 +258,7 @@ impl Db {
                 phase: r.get::<_, Option<String>>(10)?.as_deref().and_then(Phase::parse),
                 force: r.get(11)?,
                 device_kind: r.get(12)?,
+                uninstall: r.get(13)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)

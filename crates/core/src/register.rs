@@ -3,6 +3,14 @@ use crate::{data_dir, device, ipa};
 use anyhow::{Context, bail};
 use std::path::Path;
 
+/// Deletes an IPA Refill copied in once its app is removed; never a user's original.
+pub fn delete_stored(ipa: &str) -> anyhow::Result<()> {
+    if Path::new(ipa).starts_with(data_dir()) {
+        std::fs::remove_file(ipa)?;
+    }
+    Ok(())
+}
+
 /// Registers an unsigned IPA (copied into Refill's data dir so the source can move), signed by
 /// `team`, and targets it at `devices`. Re-adding the same bundle ID only adds devices and keeps
 /// its original team. Returns the app's name.

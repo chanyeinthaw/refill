@@ -25,16 +25,16 @@ pub struct Outcome {
     pub result: anyhow::Result<()>,
 }
 
-/// Whether a target needs work: reinstall requested, or never installed or expiring soon and
-/// not in failure backoff.
+/// Whether a target needs work: reinstall requested; or an uninstall, or an install that is
+/// missing or expiring soon, not in failure backoff.
 pub fn is_due(t: &Target, now: i64) -> bool {
     if t.force {
         return true;
     }
-    let expiring = t.expires.is_none_or(|e| e < now + REFRESH_WITHIN.as_secs() as i64);
     let backing_off = t.last_error.is_some()
         && t.last_attempt.is_some_and(|a| a > now - RETRY_AFTER.as_secs() as i64);
-    expiring && !backing_off
+    let expiring = t.expires.is_none_or(|e| e < now + REFRESH_WITHIN.as_secs() as i64);
+    (t.uninstall || expiring) && !backing_off
 }
 
 pub fn signer<'a>(account: &'a account::Account, template: &'a Path) -> Signer<'a> {
@@ -59,6 +59,13 @@ pub fn run(db: &Db, force: bool) -> anyhow::Result<Vec<Outcome>> {
 
     let mut outcomes = Vec::new();
     for t in due.into_iter().filter(|t| paired.contains(&t.udid)) {
+        if t.uninstall {
+            if let Err(e) = uninstall_one(db, &t) {
+                db.record_install(t.app.id, &t.udid, Err(&format!("{e:#}")))?;
+                outcomes.push(Outcome { app: t.app.name, device: t.device_name, result: Err(e) });
+            }
+            continue;
+        }
         let result = match accounts.iter().find(|a| a.team == t.app.team) {
             Some(a) => refresh_one(db, &signer(a, &template), &t),
             None => Err(anyhow::anyhow!("not signed in to team {} in Xcode", t.app.team)),
@@ -87,6 +94,19 @@ fn refresh_one(db: &Db, signer: &Signer, t: &Target) -> anyhow::Result<i64> {
     db.set_phase(t.app.id, &t.udid, Phase::Installing)?;
     device::install(&t.udid, &signed.unpacked.app)?;
     Ok(db::unix(signed.expires))
+}
+
+/// Uninstalls one target (skipping the device if it was never installed) and forgets it,
+/// along with the app if this was its last device.
+fn uninstall_one(db: &Db, t: &Target) -> anyhow::Result<()> {
+    if t.expires.is_some() {
+        db.set_phase(t.app.id, &t.udid, Phase::Uninstalling)?;
+        device::uninstall(&t.udid, &t.app.bundle_id)?;
+    }
+    match db.remove_target(t.app.id, &t.udid)? {
+        Some(ipa) => crate::register::delete_stored(&ipa),
+        None => Ok(()),
+    }
 }
 
 /// Refuses a bundle ID that would be a new App ID past the weekly budget. IDs Xcode already

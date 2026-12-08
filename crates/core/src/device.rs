@@ -73,6 +73,13 @@ pub fn list() -> anyhow::Result<Vec<Device>> {
         .collect())
 }
 
+/// Removes an app, and its data, from the device.
+pub fn uninstall(udid: &str, bundle_id: &str) -> anyhow::Result<()> {
+    run(Command::new("/usr/bin/xcrun")
+        .args(["devicectl", "device", "uninstall", "app", "--quiet", "--device", udid, bundle_id]))
+    .map(drop)
+}
+
 /// Installs (or replaces) a signed `.app` on the device.
 pub fn install(udid: &str, app: &Path) -> anyhow::Result<()> {
     run(Command::new("/usr/bin/xcrun")

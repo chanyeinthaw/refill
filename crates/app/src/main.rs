@@ -6,7 +6,7 @@
 
 use refill_core::account::{self, Account};
 use refill_core::db::{self, Db, Phase, Target};
-use refill_core::{data_dir, device, login, refresh, register};
+use refill_core::{device, login, refresh, register};
 use rune::{
     App, AppHandle, AppSpec, Chrome, ColorScheme, Cx, El, FileDialogOptions, ScrollSpec, Tx, WindowOptions, col, el, row,
     spacer,
@@ -59,6 +59,13 @@ struct Pending {
     chosen: Vec<String>,
 }
 
+/// An uninstall to confirm: one device, or all of the app's devices when `udid` is None.
+struct Uninstall {
+    app_id: i64,
+    udid: Option<String>,
+    title: String,
+}
+
 struct State {
     handle: AppHandle<State>,
     snap: Snapshot,
@@ -66,6 +73,8 @@ struct State {
     adding: bool,
     /// Key of the open menu: "settings", "app-<id>" or "t-<id>-<udid>".
     menu: Option<String>,
+    /// An uninstall waiting for confirmation.
+    confirm: Option<Uninstall>,
     open_at_login: bool,
     error: Option<String>,
 }
@@ -181,12 +190,10 @@ fn confirm_add(s: &mut State) {
     });
 }
 
-/// Deletes an IPA Refill copied in after its app is removed; never a user's original.
-fn delete_stored(ipa: &str) -> anyhow::Result<()> {
-    if PathBuf::from(ipa).starts_with(data_dir()) {
-        std::fs::remove_file(ipa)?;
-    }
-    Ok(())
+/// Opens the uninstall confirmation for one device, or every device with no `udid`.
+fn confirm_uninstall(s: &mut State, app_id: i64, udid: Option<String>, title: String) {
+    s.menu = None;
+    s.confirm = Some(Uninstall { app_id, udid, title });
 }
 
 fn toggle_menu(s: &mut State, key: &str) {
@@ -284,6 +291,8 @@ fn detail(t: &Target, k: &Kit) -> (String, rune::Color) {
     match (t.phase, &t.last_error) {
         (Some(Phase::Signing), _) => ("Signing…".into(), k.c.text_accent),
         (Some(Phase::Installing), _) => ("Installing…".into(), k.c.text_accent),
+        (Some(Phase::Uninstalling), _) => ("Uninstalling…".into(), k.c.danger.fg),
+        (None, None) if t.uninstall => ("Waiting to uninstall".into(), k.c.text_weak),
         _ if t.force => ("Waiting to reinstall".into(), k.c.text_weak),
         (None, Some(e)) => {
             let retry_at = t.last_attempt.unwrap_or_default() + refresh::RETRY_AFTER.as_secs() as i64;
@@ -314,26 +323,34 @@ fn device_row(s: &State, t: &Target, k: &Kit, layer: &mut Vec<El>) -> El {
     let key = format!("t-{}-{}", t.app.id, t.udid);
     let (app_id, udid) = (t.app.id, t.udid.clone());
     let udid2 = udid.clone();
-    let busy = t.phase.is_some() || t.force;
+    // Inert while busy; an uninstall in progress leaves nothing else to do.
+    let busy = t.phase.is_some() || t.force || t.uninstall;
     let mut reinstall = MenuItem::new("Reinstall now");
+    let mut stop = MenuItem::new("Stop refreshing");
+    let mut uninstall = MenuItem::new("Uninstall from device").key("uninstall").danger(true);
     if !busy {
         reinstall = reinstall.on_select(move |s: &mut State| with_db(s, |db| db.request_reinstall(app_id, &udid)));
-    }
-    let actions = menu(s, &key, menu_button(s, &key, &icons::OUTLINE_DOTS, &format!("{} actions", t.device_name), k))
-        .min_width(200.0)
-        .item(reinstall)
-        .item(MenuItem::new("Stop refreshing").danger(true).on_select(move |s: &mut State| {
+        stop = stop.on_select(move |s: &mut State| {
             with_db(s, |db| match db.remove_target(app_id, &udid2)? {
-                Some(ipa) => delete_stored(&ipa),
+                Some(ipa) => register::delete_stored(&ipa),
                 None => Ok(()),
             })
-        }))
+        });
+        let (udid, title) = (t.udid.clone(), format!("Uninstall {} from {}?", t.app.name, t.device_name));
+        uninstall = uninstall.on_select(move |s: &mut State| confirm_uninstall(s, app_id, Some(udid.clone()), title.clone()));
+    }
+    let actions = menu(s, &key, menu_button(s, &key, &icons::OUTLINE_DOTS, &format!("{} actions", t.device_name), k))
+        .min_width(220.0)
+        .item(reinstall)
+        .item(stop)
+        .separator()
+        .item(uninstall)
         .build(k, layer);
     let mut r = row().key(key.clone()).w_full().min_h(52.0).py(6.0).gap(12.0).center_y()
         .child(device_glyph(&t.device_kind, k))
         .child(info)
         .child(spacer());
-    if let Some(badge) = expiry_badge(t, k) {
+    if let Some(badge) = expiry_badge(t, k).filter(|_| !t.uninstall) {
         r = r.child(badge);
     }
     r.child(actions)
@@ -358,13 +375,21 @@ fn app_card(s: &State, targets: &[&Target], k: &Kit, layer: &mut Vec<El>) -> El 
     }
     let key = format!("app-{app_id}");
     let name = app.name.clone();
+    let uninstall_all = match targets.len() {
+        1 => format!("Uninstall {} from {}?", app.name, targets[0].device_name),
+        n => format!("Uninstall {} from {n} devices?", app.name),
+    };
     let actions = menu(s, &key, menu_button(s, &key, &icons::OUTLINE_DOTS, &format!("{} actions", app.name), k))
         .min_width(200.0)
         .item(MenuItem::new("Add device…").key("add-device").on_select(move |s: &mut State| {
             start_adding(s, AddTo::Existing { app_id, name: name.clone() })
         }))
-        .item(MenuItem::new("Remove from Refill").danger(true).on_select(move |s: &mut State| {
-            with_db(s, |db| delete_stored(&db.remove_app(app_id)?))
+        .item(MenuItem::new("Stop refreshing everywhere").on_select(move |s: &mut State| {
+            with_db(s, |db| register::delete_stored(&db.remove_app(app_id)?))
+        }))
+        .separator()
+        .item(MenuItem::new("Uninstall from all devices").danger(true).on_select(move |s: &mut State| {
+            confirm_uninstall(s, app_id, None, uninstall_all.clone())
         }))
         .build(k, layer);
     let header = row().gap(12.0).center_y()
@@ -501,6 +526,27 @@ fn add_dialog(s: &State, p: &Pending, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
+/// Confirms an uninstall; the agent then removes the app from the device(s) and forgets it.
+fn uninstall_dialog(c: &Uninstall, k: &Kit, layer: &mut Vec<El>) {
+    let footer = row().w_full().gap(8.0)
+        .child(spacer())
+        .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.confirm = None).build(k))
+        .child(Button::new("Uninstall").variant(ButtonVariant::Danger).on_press(|s: &mut State| {
+            let Some(c) = s.confirm.take() else { return };
+            with_db(s, |db| db.request_uninstall(c.app_id, c.udid.as_deref()));
+        }).build(k));
+    Dialog::new("uninstall", c.title.clone())
+        .description("Its data on the device is deleted too.")
+        .open(true)
+        .modal(true)
+        .width(360.0)
+        .fit()
+        .click_outside(true)
+        .footer(footer)
+        .on_close(|s: &mut State| s.confirm = None)
+        .build(k, layer);
+}
+
 fn empty(s: &State, k: &Kit) -> El {
     let (message, button) = if s.snap.accounts.is_empty() {
         ("Sign in to Xcode to start", Button::new("Open Xcode").on_press(|_: &mut State| open_xcode()))
@@ -544,6 +590,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     }
     if let Some(p) = &s.pending {
         add_dialog(s, p, k, &mut layer);
+    }
+    if let Some(c) = &s.confirm {
+        uninstall_dialog(c, k, &mut layer);
     }
     let mut rest = s.snap.targets.iter().peekable();
     while let Some(first) = rest.next() {
@@ -594,7 +643,7 @@ fn main() {
             Ok(snap) => (snap, None),
             Err(e) => (Snapshot::default(), Some(format!("{e:#}"))),
         };
-        State { handle, snap, pending: None, adding: false, menu: None, open_at_login: login::enabled(), error }
+        State { handle, snap, pending: None, adding: false, menu: None, confirm: None, open_at_login: login::enabled(), error }
     })
     .run();
 }
