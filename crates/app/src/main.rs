@@ -8,7 +8,8 @@ use refill_core::account::{self, Account};
 use refill_core::db::{self, Db, Phase, Target};
 use refill_core::{data_dir, device, login, refresh, register};
 use rune::{
-    App, AppHandle, AppSpec, Chrome, ColorScheme, Cx, El, FileDialogOptions, ScrollSpec, Tx, col, el, row, spacer,
+    App, AppHandle, AppSpec, Chrome, ColorScheme, Cx, El, FileDialogOptions, ScrollSpec, Tx, WindowOptions, col, el, row,
+    spacer,
     text,
 };
 use rune_kit::{
@@ -532,9 +533,11 @@ fn main() {
         families: rune_theme_opencode::FAMILIES,
         ..AppSpec::new("Refill", (520.0, 600.0), || unreachable!(), view)
     };
-    let chrome = Chrome { full_size_content: true, traffic_lights: Some((16.0, 25.0)), drag_regions: true };
+    // Traffic lights (14 pt tall) centred in the 48 pt toolbar band: y = (48 - 14) / 2.
+    let chrome = Chrome { full_size_content: true, traffic_lights: Some((20.0, 17.0)), drag_regions: true };
     // Closing the window keeps refreshing; the Dock icon brings it back.
-    let mut app = App::new(spec).chrome(chrome).color_scheme(ColorScheme::Light).keep_running().release_gpu_when_closed();
+    let mut app = App::new(spec).chrome(chrome).color_scheme(ColorScheme::Light).keep_running().release_gpu_when_closed()
+        .window_options(WindowOptions { resizable: false, ..Default::default() });
     if std::env::args().any(|a| a == "--hidden") {
         app = app.windowless();
     }
