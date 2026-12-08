@@ -7,7 +7,7 @@ use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
-    /// Development team ID, e.g. `G6B453LQLF`.
+    /// Development team ID, e.g. `ABCDE12345`.
     pub team: String,
     /// The Apple ID from the certificate name, e.g. `you@example.com`.
     pub name: String,
