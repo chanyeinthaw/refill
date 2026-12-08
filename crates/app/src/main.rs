@@ -84,6 +84,7 @@ fn watch(handle: AppHandle<State>) -> anyhow::Result<()> {
     let db = Db::open(&refresh::db_path())?;
     let mut seen = None;
     let mut accounts = account::list()?;
+    sync_devices(&db);
     let mut loaded = Instant::now();
     loop {
         let version = db.data_version()?;
@@ -91,6 +92,7 @@ fn watch(handle: AppHandle<State>) -> anyhow::Result<()> {
         if seen != Some(version) || stale {
             if stale {
                 accounts = account::list()?;
+                sync_devices(&db);
             }
             seen = Some(version);
             loaded = Instant::now();
@@ -98,6 +100,15 @@ fn watch(handle: AppHandle<State>) -> anyhow::Result<()> {
             handle.update(move |s, _| s.snap = snap);
         }
         std::thread::sleep(POLL);
+    }
+}
+
+/// Keeps device names and kinds current (devices get renamed). Best effort: devicectl may be
+/// briefly unavailable, and stale names are harmless.
+fn sync_devices(db: &Db) {
+    let Ok(devices) = device::list() else { return };
+    for d in devices {
+        let _ = db.update_device(&d.udid, &d.name, &d.kind);
     }
 }
 
@@ -232,42 +243,78 @@ fn settings_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     .build(k, layer)
 }
 
-/// The status badge for one app on one device.
-fn status(t: &Target, k: &Kit) -> El {
-    let (label, variant) = match (t.phase, t.expires) {
-        (Some(Phase::Signing), _) => ("Signing".to_owned(), BadgeVariant::Accent),
-        (Some(Phase::Installing), _) => ("Installing".to_owned(), BadgeVariant::Accent),
-        _ if t.force => ("Queued".to_owned(), BadgeVariant::Subtle),
-        (None, None) if t.last_error.is_some() => {
-            let retry_at = t.last_attempt.unwrap_or_default() + refresh::RETRY_AFTER.as_secs() as i64;
-            let mins = (retry_at - db::now() + 59) / 60;
-            let label = if mins > 0 { format!("Retry in {mins} min") } else { "Retrying".to_owned() };
-            (label, BadgeVariant::Danger)
-        }
-        (None, None) => ("Queued".to_owned(), BadgeVariant::Subtle),
-        (None, Some(e)) => {
-            // Rounded to the nearest day.
-            let days = (e - db::now() + 43_200).div_euclid(86_400);
-            match days {
-                _ if e <= db::now() => ("Expired".to_owned(), BadgeVariant::Danger),
-                0 => ("Expires today".to_owned(), BadgeVariant::Warning),
-                1 => ("1 day".to_owned(), BadgeVariant::Warning),
-                2 => ("2 days".to_owned(), BadgeVariant::Warning),
-                d => (format!("{d} days"), BadgeVariant::Success),
-            }
-        }
+/// Days left on the install, or None if it was never installed.
+fn expiry_badge(t: &Target, k: &Kit) -> Option<El> {
+    let e = t.expires?;
+    // Rounded to the nearest day.
+    let (label, variant) = match (e - db::now() + 43_200).div_euclid(86_400) {
+        _ if e <= db::now() => ("Expired".to_owned(), BadgeVariant::Danger),
+        0 => ("Today".to_owned(), BadgeVariant::Warning),
+        1 => ("1 day".to_owned(), BadgeVariant::Warning),
+        2 => ("2 days".to_owned(), BadgeVariant::Warning),
+        d => (format!("{d} days"), BadgeVariant::Success),
     };
-    Badge::new(label).variant(variant).build(k)
+    Some(Badge::new(label).variant(variant).build(k))
+}
+
+/// A device error in a few words; known devicectl failures get plain names.
+fn friendly(error: &str) -> String {
+    let lower = error.to_lowercase();
+    if ["not reachable", "error 4000", "unable to connect", "timed out", "offline"].iter().any(|p| lower.contains(p)) {
+        return "Not reachable".into();
+    }
+    if lower.contains("maximum number of apps") {
+        return "Too many free apps on this device".into();
+    }
+    let line = error.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim();
+    ["ERROR:", "error:"].iter().fold(line, |l, p| l.strip_prefix(p).unwrap_or(l)).trim().to_owned()
+}
+
+fn ago(secs: i64) -> String {
+    if secs < 60 {
+        "just now".into()
+    } else if secs < 3_600 {
+        format!("{} min ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{} h ago", secs / 3_600)
+    } else {
+        format!("{} days ago", secs / 86_400)
+    }
+}
+
+/// The line under a device's name: what's happening, or what happened last.
+fn detail(t: &Target, k: &Kit) -> (String, rune::Color) {
+    let now = db::now();
+    match (t.phase, &t.last_error) {
+        (Some(Phase::Signing), _) => ("Signing…".into(), k.c.text_accent),
+        (Some(Phase::Installing), _) => ("Installing…".into(), k.c.text_accent),
+        _ if t.force => ("Waiting to reinstall".into(), k.c.text_weak),
+        (None, Some(e)) => {
+            let retry_at = t.last_attempt.unwrap_or_default() + refresh::RETRY_AFTER.as_secs() as i64;
+            let mins = (retry_at - now + 59) / 60;
+            let retry = if mins > 0 { format!("retrying in {mins} min") } else { "retrying".into() };
+            (format!("{} · {retry}", friendly(e)), k.c.danger.fg)
+        }
+        (None, None) => match (t.expires, t.last_attempt) {
+            (None, _) => ("Waiting to install".into(), k.c.text_weak),
+            (Some(_), Some(at)) => (format!("Refreshed {}", ago(now - at)), k.c.text_weak),
+            (Some(_), None) => ("Installed".into(), k.c.text_weak),
+        },
+    }
+}
+
+/// An outline of the device (phone or tablet), centred in the 36 pt column under the app's
+/// monogram so device names line up with the app name.
+fn device_glyph(kind: &str, k: &Kit) -> El {
+    let (w, h) = if kind == "iPad" { (16.0, 20.0) } else { (12.0, 20.0) };
+    el().size(36.0, 36.0).center().child(el().size(w, h).radius(3.0).border(1.5, k.c.icon_base))
 }
 
 fn device_row(s: &State, t: &Target, k: &Kit, layer: &mut Vec<El>) -> El {
-    let mut info = col().gap(2.0).shrink()
-        .child(text(t.device_name.clone()).font(k.ty.ui).color(k.c.text_base).truncate());
-    if let (Some(e), None) = (&t.last_error, t.phase) {
-        let line = e.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim();
-        let line = ["ERROR:", "error:"].iter().fold(line, |l, p| l.strip_prefix(p).unwrap_or(l)).trim().to_owned();
-        info = info.child(text(line).font(k.ty.small).color(k.c.danger.fg).truncate());
-    }
+    let (line, color) = detail(t, k);
+    let info = col().gap(1.0).shrink()
+        .child(text(t.device_name.clone()).font(k.ty.ui_medium).color(k.c.text_strong).truncate())
+        .child(text(line).font(k.ty.small).color(color).truncate());
     let key = format!("t-{}-{}", t.app.id, t.udid);
     let (app_id, udid) = (t.app.id, t.udid.clone());
     let udid2 = udid.clone();
@@ -286,11 +333,14 @@ fn device_row(s: &State, t: &Target, k: &Kit, layer: &mut Vec<El>) -> El {
             })
         }))
         .build(k, layer);
-    row().key(key.clone()).w_full().min_h(44.0).py(6.0).gap(8.0).center_y()
+    let mut r = row().key(key.clone()).w_full().min_h(52.0).py(6.0).gap(12.0).center_y()
+        .child(device_glyph(&t.device_kind, k))
         .child(info)
-        .child(spacer())
-        .child(status(t, k))
-        .child(actions)
+        .child(spacer());
+    if let Some(badge) = expiry_badge(t, k) {
+        r = r.child(badge);
+    }
+    r.child(actions)
 }
 
 /// A square with the app's initial, standing in for its icon.
@@ -303,11 +353,13 @@ fn monogram(name: &str, k: &Kit) -> El {
 fn app_card(s: &State, targets: &[&Target], k: &Kit, layer: &mut Vec<El>) -> El {
     let app = &targets[0].app;
     let app_id = app.id;
-    let subtitle = if s.snap.accounts.len() > 1 {
-        format!("{} · {}", app.bundle_id, s.snap.account_name(&app.team))
-    } else {
-        app.bundle_id.clone()
-    };
+    let mut subtitle = app.bundle_id.clone();
+    if s.snap.accounts.len() > 1 {
+        subtitle = format!("{subtitle} · {}", s.snap.account_name(&app.team));
+    }
+    if targets.len() > 1 {
+        subtitle = format!("{subtitle} · {} devices", targets.len());
+    }
     let key = format!("app-{app_id}");
     let name = app.name.clone();
     let actions = menu(s, &key, menu_button(s, &key, &icons::OUTLINE_DOTS, &format!("{} actions", app.name), k))
@@ -326,17 +378,19 @@ fn app_card(s: &State, targets: &[&Target], k: &Kit, layer: &mut Vec<El>) -> El 
             .child(text(subtitle).font(k.ty.small).color(k.c.text_weak).truncate()))
         .child(spacer())
         .child(actions);
-    let mut devices = col().w_full();
+    // One flat card: the header, then device rows. Dividers start at the text column, as in
+    // macOS lists; the first spans the card to separate the header.
+    let mut card = col().key(key).w_full().px(14.0).pt(12.0).pb(4.0).radius(12.0)
+        .fill(k.c.surface_raised).border(1.0, k.c.border_weak)
+        .child(header.pb(12.0))
+        .child(el().h(1.0).mx(-14.0).fill(k.c.border_weak));
     for (i, t) in targets.iter().enumerate() {
         if i > 0 {
-            devices = devices.child(el().w_full().h(1.0).fill(k.c.border_weak));
+            card = card.child(el().h(1.0).ml(48.0).fill(k.c.border_weak));
         }
-        devices = devices.child(device_row(s, t, k, layer));
+        card = card.child(device_row(s, t, k, layer));
     }
-    col().key(key).w_full().gap(8.0).px(14.0).pt(14.0).pb(6.0).radius(12.0)
-        .fill(k.c.surface_raised).border(1.0, k.c.border_weak)
-        .child(header)
-        .child(devices)
+    card
 }
 
 fn add_card(s: &State, p: &Pending, k: &Kit) -> El {

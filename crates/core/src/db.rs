@@ -29,6 +29,8 @@ pub struct Target {
     pub app: App,
     pub udid: String,
     pub device_name: String,
+    /// "iPhone", "iPad", …; empty until the device has been listed.
+    pub device_kind: String,
     /// Profile expiry of the latest successful install, if any.
     pub expires: Option<i64>,
     pub last_error: Option<String>,
@@ -128,6 +130,12 @@ impl Db {
                  PRAGMA user_version = 3;",
             )?;
         }
+        if version < 4 {
+            conn.execute_batch(
+                "ALTER TABLE targets ADD COLUMN device_kind TEXT NOT NULL DEFAULT '';
+                 PRAGMA user_version = 4;",
+            )?;
+        }
         Ok(Self(conn))
     }
 
@@ -153,6 +161,17 @@ impl Db {
                 |r| Ok(App { id: r.get(0)?, name: r.get(1)?, ipa: r.get(2)?, bundle_id: r.get(3)?, team: r.get(4)? }),
             )
             .optional()?)
+    }
+
+    /// Updates a device's name and kind on every target, only writing when something changed
+    /// (a write wakes every window's reload).
+    pub fn update_device(&self, udid: &str, name: &str, kind: &str) -> anyhow::Result<()> {
+        self.0.execute(
+            "UPDATE targets SET device_name = ?2, device_kind = ?3
+             WHERE udid = ?1 AND (device_name != ?2 OR device_kind != ?3)",
+            params![udid, name, kind],
+        )?;
+        Ok(())
     }
 
     /// Asks the agent to reinstall now, skipping the due check and any retry wait.
@@ -204,7 +223,7 @@ impl Db {
     pub fn targets(&self) -> anyhow::Result<Vec<Target>> {
         let mut stmt = self.0.prepare(
             "SELECT a.id, a.name, a.ipa, a.bundle_id, a.team, t.udid, t.device_name, t.expires,
-                    t.last_error, t.last_attempt, t.phase, t.force
+                    t.last_error, t.last_attempt, t.phase, t.force, t.device_kind
              FROM targets t JOIN apps a ON a.id = t.app_id ORDER BY a.name, t.udid",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -217,6 +236,7 @@ impl Db {
                 last_attempt: r.get(9)?,
                 phase: r.get::<_, Option<String>>(10)?.as_deref().and_then(Phase::parse),
                 force: r.get(11)?,
+                device_kind: r.get(12)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)

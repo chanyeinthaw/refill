@@ -8,6 +8,8 @@ use std::process::Command;
 pub struct Device {
     pub udid: String,
     pub name: String,
+    /// "iPhone", "iPad", …, as devicectl reports it.
+    pub kind: String,
     /// devicectl's tunnel state: "connected" or "disconnected". Paired Wi-Fi devices
     /// that are reachable still report "disconnected" until something talks to them,
     /// so this is informational, not a reachability check.
@@ -46,6 +48,8 @@ struct Props {
 struct Hw {
     reality: String,
     udid: String,
+    #[serde(default)]
+    device_type: String,
 }
 
 /// Paired physical devices.
@@ -63,6 +67,7 @@ pub fn list() -> anyhow::Result<Vec<Device>> {
         .map(|d| Device {
             udid: d.hardware_properties.udid,
             name: d.device_properties.name,
+            kind: d.hardware_properties.device_type,
             tunnel_state: d.connection_properties.tunnel_state,
         })
         .collect())
