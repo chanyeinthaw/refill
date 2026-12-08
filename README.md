@@ -101,3 +101,7 @@ time.
 | `template` | The Xcode project used to fetch profiles (generated from `project.yml` with XcodeGen) |
 | `assets` | App and menu bar icons (SVG sources and generated files) |
 | `scripts/bundle.sh` | Builds `Refill.app` |
+
+## License
+
+MIT. See [LICENSE](LICENSE).
