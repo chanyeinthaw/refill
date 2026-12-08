@@ -7,8 +7,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Free accounts may register this many new App IDs per rolling 7 days (extensions count).
 pub const APP_ID_LIMIT: u32 = 10;
-/// Free accounts may have this many sideloaded apps on a device.
-pub const APPS_PER_DEVICE: u32 = 3;
 const WEEK: i64 = 7 * 24 * 3600;
 
 pub struct Db(Connection);
@@ -242,16 +240,9 @@ impl Db {
         Ok(())
     }
 
-    /// Targets the app at a device, refusing a fourth app on the same device.
+    /// Targets the app at a device. The free-account limit on apps per device isn't checked
+    /// here: only the device knows its count (it refuses the install when full).
     pub fn add_target(&self, app_id: i64, udid: &str, device_name: &str) -> anyhow::Result<()> {
-        let count: u32 = self.0.query_row(
-            "SELECT COUNT(*) FROM targets WHERE udid = ? AND app_id != ?",
-            params![udid, app_id],
-            |r| r.get(0),
-        )?;
-        if count >= APPS_PER_DEVICE {
-            bail!("{udid} already has {count} Refill apps; free accounts allow {APPS_PER_DEVICE}");
-        }
         self.0.execute(
             "INSERT OR IGNORE INTO targets (app_id, udid, device_name) VALUES (?, ?, ?)",
             params![app_id, udid, device_name],

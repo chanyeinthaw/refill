@@ -266,7 +266,8 @@ fn friendly(error: &str) -> String {
     if ["not reachable", "error 4000", "unable to connect", "timed out", "offline"].iter().any(|p| lower.contains(p)) {
         return "Not reachable".into();
     }
-    if lower.contains("maximum number of apps") {
+    // iOS: "…reached the maximum number of installed apps using a free developer profile".
+    if lower.contains("maximum number of installed apps") {
         return "Too many free apps on this device".into();
     }
     let line = error.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim();
@@ -347,7 +348,8 @@ fn device_row(s: &State, t: &Target, k: &Kit, layer: &mut Vec<El>) -> El {
         .separator()
         .item(uninstall)
         .build(k, layer);
-    let mut r = row().key(key.clone()).w_full().min_h(52.0).py(6.0).gap(12.0).center_y()
+    let mut r = row().key(key.clone()).w_full().min_h(52.0).px(2.0).py(6.0).gap(12.0).center_y().radius(10.0)
+        .hover_fill(k.c.layer_01)
         .child(device_glyph(&t.device_kind, k))
         .child(info)
         .child(spacer());
@@ -400,23 +402,20 @@ fn app_card(s: &State, targets: &[&Target], k: &Kit, layer: &mut Vec<El>) -> El 
             .child(text(subtitle).font(k.ty.small).color(k.c.text_weak).truncate()))
         .child(spacer())
         .child(actions);
-    // One flat card: the header, then device rows. Dividers start at the text column, as in
-    // macOS lists; the first spans the card to separate the header.
-    let mut card = col().key(key).w_full().px(14.0).pt(12.0).pb(4.0).radius(12.0)
-        .fill(k.c.surface_raised).border(1.0, k.c.border_weak)
-        .child(header.pb(12.0))
-        .child(el().h(1.0).mx(-14.0).fill(k.c.border_weak));
-    for (i, t) in targets.iter().enumerate() {
-        if i > 0 {
-            card = card.child(el().h(1.0).ml(48.0).fill(k.c.border_weak));
-        }
-        card = card.child(device_row(s, t, k, layer));
+    // A white card raised off the gray window by a soft shadow: no borders or divider lines.
+    // Spacing separates the header from the devices, and each device row from the next.
+    let mut devices = col().w_full().gap(2.0);
+    for t in targets {
+        devices = devices.child(device_row(s, t, k, layer));
     }
-    card
+    col().key(key).w_full().gap(8.0).padding(12.0).radius(14.0).fill(k.c.surface_raised)
+        .shadow(1.0, 3.0, rune::oklcha(0.0, 0.0, 0.0, 0.05))
+        .shadow(4.0, 16.0, rune::oklcha(0.0, 0.0, 0.0, 0.07))
+        .child(header.px(2.0).pt(2.0))
+        .child(devices)
 }
 
-/// A selectable list row: leading glyph, title and detail, a check when selected. Rows that
-/// can't be chosen are dimmed and inert.
+/// A selectable list row: leading glyph, title and detail, a check when selected.
 fn choice_row(key: String, lead: El, title: &str, detail: &str, selected: bool, k: &Kit) -> El {
     let check = if selected {
         el().size(20.0, 20.0).radius(10.0).center().fill(k.c.bg_contrast)
@@ -479,27 +478,18 @@ fn add_dialog(s: &State, p: &Pending, k: &Kit, layer: &mut Vec<El>) {
                 body = body.child(text("No other paired devices").font(k.ty.ui).color(k.c.text_weak).padding(8.0));
             }
             for d in offered {
-                let used = s.snap.targets.iter().filter(|t| t.udid == d.udid).count() as u32;
-                let full = used >= db::APPS_PER_DEVICE;
-                let detail = if full {
-                    format!("Full · {used} of {} free apps", db::APPS_PER_DEVICE)
-                } else {
-                    format!("{used} of {} free apps", db::APPS_PER_DEVICE)
-                };
+                // No slot count: the free-app limit is the device's to enforce (see `friendly`).
                 let selected = p.chosen.contains(&d.udid);
-                let row = choice_row(format!("dev-{}", d.udid), device_glyph(&d.kind, k), &d.name, &detail, selected, k);
-                body = body.child(if full {
-                    row.opacity(0.5)
-                } else {
-                    let udid = d.udid.clone();
-                    row.on_press(move |s: &mut State| {
+                let udid = d.udid.clone();
+                let row = choice_row(format!("dev-{}", d.udid), device_glyph(&d.kind, k), &d.name, &d.kind, selected, k)
+                    .on_press(move |s: &mut State| {
                         let Some(p) = &mut s.pending else { return };
                         match p.chosen.iter().position(|u| *u == udid) {
                             Some(i) => drop(p.chosen.remove(i)),
                             None => p.chosen.push(udid.clone()),
                         }
-                    })
-                });
+                    });
+                body = body.child(row);
             }
         }
     }
@@ -609,7 +599,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     } else {
         col().key("scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body)
     };
-    let mut root = col().w_full().h_full().fill(k.c.bg_base).child(toolbar.build(k)).child(content);
+    let mut root = col().w_full().h_full().fill(k.c.layer_02).child(toolbar.build(k)).child(content);
     for overlay in layer {
         root = root.child(overlay);
     }
