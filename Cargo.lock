@@ -2360,7 +2360,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54a351c59c9045dfd196da7bc84279dbe6d891c2fc0bb19b988de169dd60f1c9"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2821,6 +2821,7 @@ dependencies = [
  "refill-core",
  "rune",
  "rune-kit",
+ "rune-theme-opencode",
 ]
 
 [[package]]
@@ -3176,6 +3177,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-theme-opencode"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=942268e75f81feaefca70b8890eaab377307d29b#942268e75f81feaefca70b8890eaab377307d29b"
+dependencies = [
+ "rune",
+ "rune-kit",
+ "serde_json",
+]
+
+[[package]]
 name = "rune-tiny-skia-path"
 version = "0.11.4"
 source = "git+https://github.com/anomalyco/rune?rev=942268e75f81feaefca70b8890eaab377307d29b#942268e75f81feaefca70b8890eaab377307d29b"
@@ -3474,8 +3485,8 @@ version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d204abcbdf8e88729306a8d0ca01a79d8a49969fe1f84696909d6dbc4321c1a"
 dependencies = [
- "foldhash 0.1.5",
- "hashbrown 0.15.5",
+ "foldhash 0.2.0",
+ "hashbrown 0.17.2",
 ]
 
 [[package]]

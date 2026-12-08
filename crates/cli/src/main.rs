@@ -1,18 +1,10 @@
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use refill_core::db::{self, Db};
-use refill_core::pipeline::Signer;
 use refill_core::{data_dir, device, ipa, refresh, register};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
-use std::time::{Duration, Instant, UNIX_EPOCH};
-
-/// The Xcode project built per bundle ID to make Xcode fetch profiles.
-const TEMPLATE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../template");
-/// How often the agent checks for due installs and reachable devices.
-const POLL: Duration = Duration::from_secs(10 * 60);
-/// How often the agent checks for a refresh requested from the UI.
-const WAKE: Duration = Duration::from_secs(5);
+use std::time::{Duration, UNIX_EPOCH};
 
 #[derive(Parser)]
 #[command(name = "refill", about = "Keep free-account iOS apps signed and installed")]
@@ -41,13 +33,13 @@ enum Cmd {
     },
     /// Show apps, devices, and install expiry.
     Status,
-    /// Refresh every due target on a reachable device once.
+    /// Refresh every due target on a paired device once (fails while an agent is running).
     Refresh {
         /// Refresh even if the install isn't due.
         #[arg(long)]
         force: bool,
     },
-    /// Run `refresh` forever. Meant for launchd.
+    /// Keep refreshing due targets forever. Meant for launchd; the app runs the same loop.
     Agent,
     /// Install and start a LaunchAgent that runs `refill agent` at login.
     InstallAgent,
@@ -64,7 +56,7 @@ enum Cmd {
 
 fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(data_dir())?;
-    let db = Db::open(&data_dir().join("refill.db"))?;
+    let db = Db::open(&refresh::db_path())?;
 
     match Cli::parse().cmd {
         Cmd::Setup { team, identity } => {
@@ -82,23 +74,11 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::Status => status(&db)?,
         Cmd::Refresh { force } => refresh_once(&db, force)?,
-        Cmd::Agent => {
-            let mut last = None::<Instant>;
-            loop {
-                let requested = db.take_refresh_request()?;
-                if requested || last.is_none_or(|t| t.elapsed() >= POLL) {
-                    if let Err(e) = refresh_once(&db, requested) {
-                        eprintln!("refresh failed: {e:#}");
-                    }
-                    last = Some(Instant::now());
-                }
-                std::thread::sleep(WAKE);
-            }
-        }
+        Cmd::Agent => refresh::agent(|line| eprintln!("{line}")),
         Cmd::InstallAgent => install_agent()?,
         Cmd::Sign { ipa, device, out } => {
-            let (team, identity) = settings(&db)?;
-            let signer = signer(&team, &identity);
+            let (team, identity) = refresh::settings(&db)?;
+            let signer = refresh::signer(&team, &identity);
             let app_id = ipa::Unpacked::extract(&ipa)?.bundles()?.0.bundle_id;
             let signed = signer.sign(&ipa, &device, &app_id, &|id| refresh::check_app_id(&db, &team, id))?;
             let dest = out.join(signed.unpacked.app.file_name().context("app has a name")?);
@@ -123,11 +103,13 @@ fn status(db: &Db) -> anyhow::Result<()> {
 }
 
 fn refresh_once(db: &Db, force: bool) -> anyhow::Result<()> {
-    let (team, identity) = settings(db)?;
-    for o in refresh::run(db, &signer(&team, &identity), force)? {
+    let Some(_lock) = refresh::try_lock()? else {
+        bail!("an agent is already refreshing (the LaunchAgent or an open Refill window)");
+    };
+    for o in refresh::run(db, force)? {
         match o.result {
-            Ok(()) => println!("{} on {}: installed", o.app, o.udid),
-            Err(e) => eprintln!("{} on {}: {e:#}", o.app, o.udid),
+            Ok(()) => println!("{} on {}: installed", o.app, o.device),
+            Err(e) => eprintln!("{} on {}: {e:#}", o.app, o.device),
         }
     }
     Ok(())
@@ -162,17 +144,6 @@ fn install_agent() -> anyhow::Result<()> {
     anyhow::ensure!(ok.success(), "launchctl bootstrap {domain} {} failed", path.display());
     println!("agent running; log at {}", log.display());
     Ok(())
-}
-
-fn settings(db: &Db) -> anyhow::Result<(String, String)> {
-    match (db.setting("team")?, db.setting("identity")?) {
-        (Some(t), Some(i)) => Ok((t, i)),
-        _ => bail!("run `refill setup --team <TEAM> --identity <IDENTITY>` first"),
-    }
-}
-
-fn signer<'a>(team: &'a str, identity: &'a str) -> Signer<'a> {
-    Signer { template: Path::new(TEMPLATE), team, identity, min_validity: refresh::REFRESH_WITHIN }
 }
 
 /// Formats Unix seconds as an ISO 8601 UTC timestamp.

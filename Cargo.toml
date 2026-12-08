@@ -17,6 +17,7 @@ clap = { version = "4", features = ["derive"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b", default-features = false }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "942268e75f81feaefca70b8890eaab377307d29b" }
 
 # Rune requires its patched crates in the workspace root, at the same rev as rune itself.
 [patch.crates-io]

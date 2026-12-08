@@ -30,6 +30,34 @@ pub struct Target {
     /// Profile expiry of the latest successful install, if any.
     pub expires: Option<i64>,
     pub last_error: Option<String>,
+    /// When the agent last tried this target, successful or not.
+    pub last_attempt: Option<i64>,
+    /// What the agent is doing to this target right now, if anything.
+    pub phase: Option<Phase>,
+}
+
+/// A step of a refresh in progress, shown live in the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Signing,
+    Installing,
+}
+
+impl Phase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Signing => "signing",
+            Self::Installing => "installing",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "signing" => Some(Self::Signing),
+            "installing" => Some(Self::Installing),
+            _ => None,
+        }
+    }
 }
 
 pub fn now() -> i64 {
@@ -70,7 +98,21 @@ impl Db {
                  error TEXT
              );",
         )?;
+        // Columns added after the first schema. `user_version` counts applied migrations.
+        let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < 1 {
+            conn.execute_batch(
+                "ALTER TABLE targets ADD COLUMN last_attempt INTEGER;
+                 ALTER TABLE targets ADD COLUMN phase TEXT;
+                 PRAGMA user_version = 1;",
+            )?;
+        }
         Ok(Self(conn))
+    }
+
+    /// Changes whenever another connection commits. Cheap; lets the UI reload only on change.
+    pub fn data_version(&self) -> anyhow::Result<i64> {
+        Ok(self.0.query_row("PRAGMA data_version", [], |r| r.get(0))?)
     }
 
     pub fn setting(&self, key: &str) -> anyhow::Result<Option<String>> {
@@ -86,16 +128,6 @@ impl Db {
             [key, value],
         )?;
         Ok(())
-    }
-
-    /// Asks the agent to run a forced refresh on its next wake.
-    pub fn request_refresh(&self) -> anyhow::Result<()> {
-        self.set_setting("refresh_requested", "1")
-    }
-
-    /// Clears and returns a pending refresh request.
-    pub fn take_refresh_request(&self) -> anyhow::Result<bool> {
-        Ok(self.0.execute("DELETE FROM settings WHERE key = 'refresh_requested'", [])? > 0)
     }
 
     pub fn add_app(&self, name: &str, ipa: &str, bundle_id: &str) -> anyhow::Result<i64> {
@@ -115,6 +147,13 @@ impl Db {
                 |r| Ok(App { id: r.get(0)?, name: r.get(1)?, ipa: r.get(2)?, bundle_id: r.get(3)? }),
             )
             .optional()?)
+    }
+
+    /// Forgets an app and its targets and history. Returns its stored IPA path.
+    pub fn remove_app(&self, app_id: i64) -> anyhow::Result<String> {
+        let ipa = self.0.query_row("SELECT ipa FROM apps WHERE id = ?", [app_id], |r| r.get(0))?;
+        self.0.execute("DELETE FROM apps WHERE id = ?", [app_id])?;
+        Ok(ipa)
     }
 
     pub fn set_bundle_id(&self, app_id: i64, bundle_id: &str) -> anyhow::Result<()> {
@@ -141,7 +180,8 @@ impl Db {
 
     pub fn targets(&self) -> anyhow::Result<Vec<Target>> {
         let mut stmt = self.0.prepare(
-            "SELECT a.id, a.name, a.ipa, a.bundle_id, t.udid, t.device_name, t.expires, t.last_error
+            "SELECT a.id, a.name, a.ipa, a.bundle_id, t.udid, t.device_name, t.expires, t.last_error,
+                    t.last_attempt, t.phase
              FROM targets t JOIN apps a ON a.id = t.app_id ORDER BY a.name, t.udid",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -151,12 +191,28 @@ impl Db {
                 device_name: r.get(5)?,
                 expires: r.get(6)?,
                 last_error: r.get(7)?,
+                last_attempt: r.get(8)?,
+                phase: r.get::<_, Option<String>>(9)?.as_deref().and_then(Phase::parse),
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Records an install attempt: success updates the target's expiry, failure keeps it.
+    pub fn set_phase(&self, app_id: i64, udid: &str, phase: Phase) -> anyhow::Result<()> {
+        self.0.execute(
+            "UPDATE targets SET phase = ? WHERE app_id = ? AND udid = ?",
+            params![phase.as_str(), app_id, udid],
+        )?;
+        Ok(())
+    }
+
+    /// Clears phases left behind by an agent that stopped mid-refresh.
+    pub fn clear_phases(&self) -> anyhow::Result<()> {
+        self.0.execute("UPDATE targets SET phase = NULL WHERE phase IS NOT NULL", [])?;
+        Ok(())
+    }
+
+    /// Records an install attempt and ends its phase: success updates the expiry, failure keeps it.
     pub fn record_install(&self, app_id: i64, udid: &str, result: Result<i64, &str>) -> anyhow::Result<()> {
         let (expires, error) = match result {
             Ok(e) => (Some(e), None),
@@ -167,8 +223,9 @@ impl Db {
             params![app_id, udid, now(), error],
         )?;
         self.0.execute(
-            "UPDATE targets SET expires = COALESCE(?3, expires), last_error = ?4 WHERE app_id = ?1 AND udid = ?2",
-            params![app_id, udid, expires, error],
+            "UPDATE targets SET expires = COALESCE(?3, expires), last_error = ?4, last_attempt = ?5, phase = NULL
+             WHERE app_id = ?1 AND udid = ?2",
+            params![app_id, udid, expires, error, now()],
         )?;
         Ok(())
     }
