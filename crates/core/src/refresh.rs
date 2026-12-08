@@ -128,17 +128,13 @@ pub fn check_installed(db: &Db) -> anyhow::Result<()> {
 }
 
 /// Uninstalls one target (skipping the device if the app was never installed or is already
-/// gone) and forgets it,
-/// along with the app if this was its last device.
+/// gone) and forgets it. The app stays registered.
 fn uninstall_one(db: &Db, t: &Target) -> anyhow::Result<()> {
     if t.expires.is_some() && !t.missing {
         db.set_phase(t.app.id, &t.udid, Phase::Uninstalling)?;
         device::uninstall(&t.udid, &t.app.bundle_id)?;
     }
-    match db.remove_target(t.app.id, &t.udid)? {
-        Some(ipa) => crate::register::delete_stored(&ipa),
-        None => Ok(()),
-    }
+    db.remove_target(t.app.id, &t.udid)
 }
 
 /// Refuses a bundle ID that would be a new App ID past the weekly budget. IDs Xcode already

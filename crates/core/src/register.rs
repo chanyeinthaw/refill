@@ -1,12 +1,18 @@
 use crate::db::Db;
-use crate::{data_dir, device, ipa};
+use crate::{data_dir, device, icon, ipa};
 use anyhow::{Context, bail};
 use std::path::Path;
 
-/// Deletes an IPA Refill copied in once its app is removed; never a user's original.
-pub fn delete_stored(ipa: &str) -> anyhow::Result<()> {
-    if Path::new(ipa).starts_with(data_dir()) {
-        std::fs::remove_file(ipa)?;
+/// Forgets an app entirely: its targets, history, the IPA Refill copied in (never a user's
+/// original) and its icon. Doesn't touch devices.
+pub fn remove(db: &Db, app_id: i64) -> anyhow::Result<()> {
+    let ipa = db.remove_app(app_id)?;
+    if Path::new(&ipa).starts_with(data_dir()) {
+        std::fs::remove_file(&ipa)?;
+    }
+    let icon = icon::path(app_id);
+    if icon.exists() {
+        std::fs::remove_file(icon)?;
     }
     Ok(())
 }
@@ -34,7 +40,10 @@ pub fn register(db: &Db, source: &Path, team: &str, devices: &[String]) -> anyho
             std::fs::create_dir_all(&dir)?;
             let stored = dir.join(format!("{bundle_id}.ipa"));
             std::fs::copy(source, &stored)?;
-            db.add_app(&name, &stored.to_string_lossy(), &bundle_id, team)?
+            let id = db.add_app(&name, &stored.to_string_lossy(), &bundle_id, team)?;
+            // The icon is cosmetic: an IPA without a loose icon PNG still registers.
+            icon::extract(&stored, &icon::path(id))?;
+            id
         }
     };
     for d in chosen {

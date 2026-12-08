@@ -11,7 +11,7 @@ const WEEK: i64 = 7 * 24 * 3600;
 
 pub struct Db(Connection);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct App {
     pub id: i64,
     pub name: String,
@@ -217,15 +217,19 @@ impl Db {
         Ok(())
     }
 
-    /// Stops keeping the app on one device. Removing its last device removes the app; then
-    /// returns its stored IPA path, like [`Self::remove_app`].
-    pub fn remove_target(&self, app_id: i64, udid: &str) -> anyhow::Result<Option<String>> {
+    /// Stops keeping the app on one device. The app stays registered, even with no devices.
+    pub fn remove_target(&self, app_id: i64, udid: &str) -> anyhow::Result<()> {
         self.0.execute("DELETE FROM targets WHERE app_id = ? AND udid = ?", params![app_id, udid])?;
-        let left: u32 = self.0.query_row("SELECT COUNT(*) FROM targets WHERE app_id = ?", [app_id], |r| r.get(0))?;
-        if left > 0 {
-            return Ok(None);
-        }
-        self.remove_app(app_id).map(Some)
+        Ok(())
+    }
+
+    /// Every registered app, by name, including ones on no device.
+    pub fn apps(&self) -> anyhow::Result<Vec<App>> {
+        let mut stmt = self.0.prepare("SELECT id, name, ipa, bundle_id, team FROM apps ORDER BY name, id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(App { id: r.get(0)?, name: r.get(1)?, ipa: r.get(2)?, bundle_id: r.get(3)?, team: r.get(4)? })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Forgets an app and its targets and history. Returns its stored IPA path.

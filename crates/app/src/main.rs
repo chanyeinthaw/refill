@@ -5,17 +5,18 @@
 #![forbid(unsafe_code)]
 
 use refill_core::account::{self, Account};
-use refill_core::db::{self, Db, Phase, Target};
-use refill_core::{device, login, refresh, register};
+use refill_core::db::{self, App, Db, Phase, Target};
+use refill_core::{device, icon, login, refresh, register};
 use rune::{
-    App, AppHandle, AppSpec, Chrome, ColorScheme, Cx, El, FileDialogOptions, ScrollSpec, Tray, TrayEvent, TrayIcon,
-    TrayItem, TraySpec, Tx, WindowOptions, col, el, row, spacer,
+    App as RuneApp, AppHandle, AppSpec, Chrome, ColorScheme, Cx, El, FileDialogOptions, ScrollSpec, Tray, TrayEvent, TrayIcon,
+    TrayItem, TraySpec, Tx, WindowOptions, Pixels, col, el, row, spacer,
     text,
 };
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Dialog, IconButton, IconButtonVariant, Kit, Menu, MenuItem, State as Look, Toolbar,
 };
 use rune_theme_opencode::icons;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,10 @@ const MAX_STALE: Duration = Duration::from_secs(60);
 struct Snapshot {
     /// Accounts signed in to Xcode, with their App IDs used this week.
     accounts: Vec<(Account, u32)>,
+    apps: Vec<App>,
     targets: Vec<Target>,
+    /// Decoded app icons by app ID; apps without one show a letter.
+    icons: HashMap<i64, Pixels>,
 }
 
 impl Snapshot {
@@ -79,12 +83,34 @@ struct State {
     error: Option<String>,
 }
 
-fn read(db: &Db, accounts: &[Account]) -> anyhow::Result<Snapshot> {
+fn read(db: &Db, accounts: &[Account], icons: &mut Icons) -> anyhow::Result<Snapshot> {
     let accounts = accounts
         .iter()
         .map(|a| Ok((a.clone(), db.app_ids_used(&a.team)?)))
         .collect::<anyhow::Result<_>>()?;
-    Ok(Snapshot { accounts, targets: db.targets()? })
+    let apps = db.apps()?;
+    let icons = apps.iter().filter_map(|a| Some((a.id, icons.get(a)?))).collect();
+    Ok(Snapshot { accounts, apps, targets: db.targets()?, icons })
+}
+
+/// Decoded app icons, cached across reloads. An app registered before icons existed gets its
+/// icon extracted from its stored IPA on first sight; an app with none is tried only once.
+#[derive(Default)]
+struct Icons(HashMap<i64, Option<Pixels>>);
+
+impl Icons {
+    fn get(&mut self, app: &App) -> Option<Pixels> {
+        self.0
+            .entry(app.id)
+            .or_insert_with(|| {
+                let path = icon::path(app.id);
+                let found = path.exists() || icon::extract(app.ipa.as_ref(), &path).unwrap_or(false);
+                let bytes = std::fs::read(&path).ok().filter(|_| found)?;
+                let (w, h, rgba) = rune::image::png_rgba_bytes(&bytes)?;
+                Some(Pixels::from_rgba(w, h, rgba))
+            })
+            .clone()
+    }
 }
 
 /// Pushes a new snapshot into the window whenever the database changes, and rereads the
@@ -93,6 +119,7 @@ fn watch(handle: AppHandle<State>) -> anyhow::Result<()> {
     let db = Db::open(&refresh::db_path())?;
     let mut seen = None;
     let mut accounts = account::list()?;
+    let mut icons = Icons::default();
     sync_devices(&db);
     let mut loaded = Instant::now();
     loop {
@@ -105,7 +132,7 @@ fn watch(handle: AppHandle<State>) -> anyhow::Result<()> {
             }
             seen = Some(version);
             loaded = Instant::now();
-            let snap = read(&db, &accounts)?;
+            let snap = read(&db, &accounts, &mut icons)?;
             handle.update(move |s, _| s.snap = snap);
         }
         std::thread::sleep(POLL);
@@ -336,10 +363,7 @@ fn device_row(s: &State, t: &Target, k: &Kit, layer: &mut Vec<El>) -> El {
     if !busy {
         reinstall = reinstall.on_select(move |s: &mut State| with_db(s, |db| db.request_reinstall(app_id, &udid)));
         stop = stop.on_select(move |s: &mut State| {
-            with_db(s, |db| match db.remove_target(app_id, &udid2)? {
-                Some(ipa) => register::delete_stored(&ipa),
-                None => Ok(()),
-            })
+            with_db(s, |db| db.remove_target(app_id, &udid2))
         });
         let (udid, title) = (t.udid.clone(), format!("Uninstall {} from {}?", t.app.name, t.device_name));
         uninstall = uninstall.on_select(move |s: &mut State| confirm_uninstall(s, app_id, Some(udid.clone()), title.clone()));
@@ -361,8 +385,20 @@ fn device_row(s: &State, t: &Target, k: &Kit, layer: &mut Vec<El>) -> El {
     r.child(actions)
 }
 
-fn app_card(s: &State, targets: &[&Target], k: &Kit, layer: &mut Vec<El>) -> El {
-    let app = &targets[0].app;
+/// The app's icon, or its initial on a gray square, with iOS-like rounded corners.
+fn app_icon(s: &State, app: &App, size: f32, k: &Kit) -> El {
+    let radius = size * 0.225;
+    match s.snap.icons.get(&app.id) {
+        Some(px) => el().size(size, size).radius(radius).clip_rounded(radius).pixels(px),
+        None => el().size(size, size).radius(radius).center().fill(k.c.layer_03).child(
+            text(app.name.chars().next().unwrap_or('?').to_uppercase().to_string())
+                .font(k.ty.small_medium)
+                .color(k.c.text_strong),
+        ),
+    }
+}
+
+fn app_card(s: &State, app: &App, targets: &[&Target], k: &Kit, layer: &mut Vec<El>) -> El {
     let app_id = app.id;
     let mut subtitle = app.bundle_id.clone();
     if s.snap.accounts.len() > 1 {
@@ -373,26 +409,30 @@ fn app_card(s: &State, targets: &[&Target], k: &Kit, layer: &mut Vec<El>) -> El 
     }
     let key = format!("app-{app_id}");
     let name = app.name.clone();
-    let uninstall_all = match targets.len() {
-        1 => format!("Uninstall {} from {}?", app.name, targets[0].device_name),
-        n => format!("Uninstall {} from {n} devices?", app.name),
+    let uninstall_all = match targets {
+        [only] => format!("Uninstall {} from {}?", app.name, only.device_name),
+        _ => format!("Uninstall {} from {} devices?", app.name, targets.len()),
     };
+    let add_name = name.clone();
+    let mut uninstall = MenuItem::new("Uninstall from all devices").danger(true);
+    if !targets.is_empty() {
+        uninstall = uninstall.on_select(move |s: &mut State| confirm_uninstall(s, app_id, None, uninstall_all.clone()));
+    }
     let actions = menu(s, &key, menu_button(s, &key, &icons::OUTLINE_DOTS, &format!("{} actions", app.name), k))
         .min_width(200.0)
         .item(MenuItem::new("Add device…").key("add-device").on_select(move |s: &mut State| {
-            start_adding(s, AddTo::Existing { app_id, name: name.clone() })
+            start_adding(s, AddTo::Existing { app_id, name: add_name.clone() })
         }))
-        .item(MenuItem::new("Stop refreshing everywhere").on_select(move |s: &mut State| {
-            with_db(s, |db| register::delete_stored(&db.remove_app(app_id)?))
+        .item(MenuItem::new("Remove from Refill").on_select(move |s: &mut State| {
+            with_db(s, |db| register::remove(db, app_id))
         }))
         .separator()
-        .item(MenuItem::new("Uninstall from all devices").danger(true).on_select(move |s: &mut State| {
-            confirm_uninstall(s, app_id, None, uninstall_all.clone())
-        }))
+        .item(uninstall)
         .build(k, layer);
     // As in macOS settings: a plain section label above a lightly bordered card of rows, with
     // faint dividers that start at the row text.
-    let label = row().w_full().gap(8.0).center_y().pl(4.0)
+    let label = row().w_full().gap(8.0).center_y().pl(2.0)
+        .child(app_icon(s, app, 24.0, k))
         .child(text(app.name.clone()).font(k.ty.ui_medium).color(k.c.text_strong))
         .child(text(subtitle).font(k.ty.small).color(k.c.text_weak).truncate())
         .child(spacer())
@@ -404,6 +444,16 @@ fn app_card(s: &State, targets: &[&Target], k: &Kit, layer: &mut Vec<El>) -> El 
             card = card.child(el().h(1.0).ml(ROW_TEXT_INSET).mr(14.0).fill(k.c.border_weak.alpha(0.5)));
         }
         card = card.child(device_row(s, t, k, layer));
+    }
+    if targets.is_empty() {
+        card = card.child(
+            row().w_full().min_h(56.0).pl(ROW_TEXT_INSET).pr(10.0).gap(12.0).center_y()
+                .child(text("Not on any device").font(k.ty.ui).color(k.c.text_weak))
+                .child(spacer())
+                .child(Button::new("Add device").variant(ButtonVariant::Ghost)
+                    .on_press(move |s: &mut State| start_adding(s, AddTo::Existing { app_id, name: name.clone() }))
+                    .build(k)),
+        );
     }
     col().key(key).w_full().gap(8.0).child(label).child(card)
 }
@@ -467,8 +517,14 @@ fn add_dialog(s: &State, p: &Pending, k: &Kit, layer: &mut Vec<El>) {
             // Devices the app is already kept on aren't offered again.
             let kept = |udid: &str| s.snap.targets.iter().any(|t| Some(t.app.id) == existing && t.udid == udid);
             let offered: Vec<_> = devices.iter().filter(|d| !kept(&d.udid)).collect();
-            if offered.is_empty() {
-                body = body.child(text("No other paired devices").font(k.ty.ui).color(k.c.text_weak).padding(8.0));
+            if devices.is_empty() {
+                body = body.child(row().w_full().padding(8.0).gap(12.0).center_y()
+                    .child(text("No paired devices").font(k.ty.ui).color(k.c.text_weak))
+                    .child(spacer())
+                    .child(Button::new("Open Xcode").variant(ButtonVariant::Ghost)
+                        .on_press(|_: &mut State| open_xcode()).build(k)));
+            } else if offered.is_empty() {
+                body = body.child(text("Already on every paired device").font(k.ty.ui).color(k.c.text_weak).padding(8.0));
             }
             for d in offered {
                 // No slot count: the free-app limit is the device's to enforce (see `friendly`).
@@ -578,16 +634,12 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(c) = &s.confirm {
         uninstall_dialog(c, k, &mut layer);
     }
-    let mut rest = s.snap.targets.iter().peekable();
-    while let Some(first) = rest.next() {
-        let mut group = vec![first];
-        while let Some(t) = rest.next_if(|t| t.app.id == first.app.id) {
-            group.push(t);
-        }
-        body = body.child(app_card(s, &group, k, &mut layer));
+    for app in &s.snap.apps {
+        let targets: Vec<&Target> = s.snap.targets.iter().filter(|t| t.app.id == app.id).collect();
+        body = body.child(app_card(s, app, &targets, k, &mut layer));
     }
 
-    let content = if s.snap.targets.is_empty() {
+    let content = if s.snap.apps.is_empty() {
         empty(s, k)
     } else {
         col().key("scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body)
@@ -623,7 +675,7 @@ fn main() {
     let chrome = Chrome { full_size_content: true, traffic_lights: Some((20.0, 17.0)), drag_regions: true };
     // A menu bar app: no Dock icon and no app menu, so ⌘Q can't stop refreshing. Closing the
     // window hides it; only Quit in the menu bar icon's menu ends the process.
-    let mut app = App::new(spec).chrome(chrome).color_scheme(ColorScheme::Light).accessory().keep_running()
+    let mut app = RuneApp::new(spec).chrome(chrome).color_scheme(ColorScheme::Light).accessory().keep_running()
         .release_gpu_when_closed()
         .window_options(WindowOptions { resizable: false, ..Default::default() });
     if std::env::args().any(|a| a == "--hidden") {
@@ -644,7 +696,8 @@ fn main() {
         }
     }
     app.init(move || {
-        let loaded = account::list().and_then(|accounts| read(&Db::open(&refresh::db_path())?, &accounts));
+        let loaded = account::list()
+            .and_then(|accounts| read(&Db::open(&refresh::db_path())?, &accounts, &mut Icons::default()));
         let (snap, error) = match loaded {
             Ok(snap) => (snap, None),
             Err(e) => (Snapshot::default(), Some(format!("{e:#}"))),

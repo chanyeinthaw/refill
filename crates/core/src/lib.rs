@@ -3,6 +3,7 @@
 pub mod account;
 pub mod db;
 pub mod device;
+pub mod icon;
 pub mod ipa;
 pub mod login;
 pub mod profile;
