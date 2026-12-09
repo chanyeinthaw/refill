@@ -21,7 +21,8 @@ enum Cmd {
     Accounts,
     /// List paired physical devices.
     Devices,
-    /// Register an unsigned IPA and the devices to keep it installed on.
+    /// Register an unsigned IPA and the devices to keep it installed on. A new build of an app
+    /// already registered replaces it.
     Add {
         ipa: PathBuf,
         /// Team ID or Apple ID to sign with; needed only with several accounts.
@@ -78,7 +79,7 @@ fn main() -> anyhow::Result<()> {
             let template = refill_core::template::path()?;
             let signer = refresh::signer(&account, &template);
             let team = &account.team;
-            let app_id = ipa::Unpacked::extract(&ipa)?.bundles()?.0.bundle_id;
+            let (_, app_id) = ipa::info(&ipa)?;
             let signed = signer.sign(&ipa, &device, &app_id, &|id| refresh::check_app_id(&db, team, id))?;
             let dest = out.join(signed.unpacked.app.file_name().context("app has a name")?);
             let ok = Command::new("/usr/bin/ditto").arg(&signed.unpacked.app).arg(&dest).status()?;

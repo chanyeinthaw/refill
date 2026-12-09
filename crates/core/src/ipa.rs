@@ -83,6 +83,28 @@ impl Unpacked {
     }
 }
 
+/// The app's name and bundle ID, read from the IPA without unpacking it.
+pub fn info(ipa: &Path) -> anyhow::Result<(String, String)> {
+    let listing = String::from_utf8(run(Command::new("/usr/bin/unzip").arg("-Z1").arg(ipa))?)?;
+    let plists: Vec<&str> = listing
+        .lines()
+        .filter(|l| {
+            let mut parts = l.split('/');
+            parts.next() == Some("Payload")
+                && parts.next().is_some_and(|app| app.ends_with(".app"))
+                && parts.next() == Some("Info.plist")
+                && parts.next().is_none()
+        })
+        .collect();
+    let [path] = plists.as_slice() else {
+        bail!("{} isn't an IPA with one app in Payload/", ipa.display());
+    };
+    let info: plist::Dictionary = plist::from_bytes(&run(Command::new("/usr/bin/unzip").arg("-p").arg(ipa).arg(path))?)?;
+    let bundle_id = info.get("CFBundleIdentifier").and_then(|v| v.as_string()).context("app has no CFBundleIdentifier")?;
+    let name = path.split('/').nth(1).and_then(|app| app.strip_suffix(".app")).context("app has a name")?;
+    Ok((name.to_owned(), bundle_id.to_owned()))
+}
+
 fn strip_apple_double(dir: &Path) -> anyhow::Result<()> {
     for e in std::fs::read_dir(dir)? {
         let e = e?;

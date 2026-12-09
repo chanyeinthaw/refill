@@ -27,16 +27,13 @@ pub struct Outcome {
     pub result: anyhow::Result<()>,
 }
 
-/// Whether a target needs work: reinstall requested; or an uninstall, or an install that is
-/// missing or expiring soon, not in failure backoff.
+/// Whether a target needs work: a reinstall request, an uninstall, or an install that is
+/// missing or expiring soon; not in failure backoff.
 pub fn is_due(t: &Target, now: i64) -> bool {
-    if t.force {
-        return true;
-    }
     let backing_off = t.last_error.is_some()
         && t.last_attempt.is_some_and(|a| a > now - RETRY_AFTER.as_secs() as i64);
     let expiring = t.expires.is_none_or(|e| e < now + REFRESH_WITHIN.as_secs() as i64);
-    (t.uninstall || (expiring && !t.missing)) && !backing_off
+    (t.force || t.uninstall || (expiring && !t.missing)) && !backing_off
 }
 
 pub fn signer<'a>(account: &'a account::Account, template: &'a Path) -> Signer<'a> {

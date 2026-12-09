@@ -211,9 +211,23 @@ impl Db {
         Ok(())
     }
 
-    /// Asks the agent to reinstall now, skipping the due check and any retry wait.
+    /// Asks the agent to reinstall now, skipping the due check and any retry wait. The request
+    /// stands until an install succeeds.
     pub fn request_reinstall(&self, app_id: i64, udid: &str) -> anyhow::Result<()> {
-        self.0.execute("UPDATE targets SET force = 1 WHERE app_id = ? AND udid = ?", params![app_id, udid])?;
+        self.0.execute(
+            "UPDATE targets SET force = 1, last_attempt = NULL WHERE app_id = ? AND udid = ?",
+            params![app_id, udid],
+        )?;
+        Ok(())
+    }
+
+    /// Points the app at a new IPA and reinstalls it on every device it's kept on.
+    pub fn replace_ipa(&self, app_id: i64, name: &str, ipa: &str) -> anyhow::Result<()> {
+        self.0.execute("UPDATE apps SET name = ?, ipa = ? WHERE id = ?", params![name, ipa, app_id])?;
+        self.0.execute(
+            "UPDATE targets SET force = 1, last_attempt = NULL WHERE app_id = ? AND uninstall = 0",
+            [app_id],
+        )?;
         Ok(())
     }
 
@@ -292,7 +306,8 @@ impl Db {
         Ok(())
     }
 
-    /// Records an install attempt and ends its phase: success updates the expiry, failure keeps it.
+    /// Records an install attempt and ends its phase: success updates the expiry and settles a
+    /// reinstall request, failure keeps both.
     pub fn record_install(&self, app_id: i64, udid: &str, result: Result<i64, &str>) -> anyhow::Result<()> {
         let (expires, error) = match result {
             Ok(e) => (Some(e), None),
@@ -304,7 +319,7 @@ impl Db {
         )?;
         self.0.execute(
             "UPDATE targets SET expires = COALESCE(?3, expires), last_error = ?4, last_attempt = ?5,
-                    phase = NULL, force = 0, missing = missing AND ?3 IS NULL
+                    phase = NULL, force = force AND ?3 IS NULL, missing = missing AND ?3 IS NULL
              WHERE app_id = ?1 AND udid = ?2",
             params![app_id, udid, expires, error, now()],
         )?;

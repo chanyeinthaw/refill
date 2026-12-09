@@ -39,6 +39,9 @@ and how many days are left.
 
 To keep refreshing after a restart, turn on **Open at login** in the gear menu.
 
+To update an app, add the new IPA with **+**, or choose **Replace IPA…** in the app's **⋯** menu.
+Refill replaces its stored copy and reinstalls the app on every device. The app keeps its data.
+
 Each app's **⋯** menu adds devices or removes the app. Each device's **⋯** menu reinstalls now,
 stops refreshing, or uninstalls the app from that device.
 

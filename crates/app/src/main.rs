@@ -6,7 +6,7 @@
 
 use refill_core::account::{self, Account};
 use refill_core::db::{self, App, Db, Phase, Target};
-use refill_core::{device, icon, login, refresh, register};
+use refill_core::{device, icon, ipa, login, refresh, register};
 use rune::{
     App as RuneApp, AppHandle, AppSpec, Chrome, ColorScheme, Cx, El, FileDialogOptions, ScrollSpec, Tray, TrayEvent, TrayIcon,
     TrayItem, TraySpec, Tx, WindowOptions, Pixels, col, el, row, spacer,
@@ -18,7 +18,7 @@ use rune_kit::{
 use rune_theme_opencode::icons;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// How often the window checks whether the database changed.
 const POLL: Duration = Duration::from_millis(500);
@@ -93,23 +93,29 @@ fn read(db: &Db, accounts: &[Account], icons: &mut Icons) -> anyhow::Result<Snap
     Ok(Snapshot { accounts, apps, targets: db.targets()?, icons })
 }
 
-/// Decoded app icons, cached across reloads. An app registered before icons existed gets its
-/// icon extracted from its stored IPA on first sight; an app with none is tried only once.
+/// Decoded app icons, cached across reloads until the icon file changes (a replaced IPA brings
+/// a new one). An app registered before icons existed gets its icon extracted from its stored
+/// IPA on first sight; an app with none is tried only once.
 #[derive(Default)]
-struct Icons(HashMap<i64, Option<Pixels>>);
+struct Icons(HashMap<i64, (Option<SystemTime>, Option<Pixels>)>);
 
 impl Icons {
     fn get(&mut self, app: &App) -> Option<Pixels> {
-        self.0
-            .entry(app.id)
-            .or_insert_with(|| {
-                let path = icon::path(app.id);
-                let found = path.exists() || icon::extract(app.ipa.as_ref(), &path).unwrap_or(false);
-                let bytes = std::fs::read(&path).ok().filter(|_| found)?;
-                let (w, h, rgba) = rune::image::png_rgba_bytes(&bytes)?;
-                Some(Pixels::from_rgba(w, h, rgba))
-            })
-            .clone()
+        let path = icon::path(app.id);
+        let modified = || std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        match self.0.get(&app.id) {
+            Some((seen, pixels)) if *seen == modified() => return pixels.clone(),
+            Some(_) => {}
+            None if !path.exists() => drop(icon::extract(app.ipa.as_ref(), &path)),
+            None => {}
+        }
+        let seen = modified();
+        let pixels = std::fs::read(&path).ok().and_then(|bytes| {
+            let (w, h, rgba) = rune::image::png_rgba_bytes(&bytes)?;
+            Some(Pixels::from_rgba(w, h, rgba))
+        });
+        self.0.insert(app.id, (seen, pixels.clone()));
+        pixels
     }
 }
 
@@ -186,9 +192,54 @@ fn start_adding(s: &mut State, to: AddTo) {
 fn pick_ipa(_: &mut State, tx: &mut Tx) {
     let options = FileDialogOptions { title: "Add IPA".into(), ..Default::default() }.filter("IPA", &["ipa"]);
     tx.open_file(options, |s: &mut State, result, _| match result {
+        Ok(Some(ipa)) => add_ipa(s, ipa),
+        Ok(None) => {}
+        Err(e) => s.error = Some(e.to_string()),
+    });
+}
+
+/// Adds a picked IPA off the UI thread. A new build of an app Refill already keeps replaces it
+/// right away; a new app opens the add card.
+fn add_ipa(s: &mut State, ipa: PathBuf) {
+    s.error = None;
+    s.adding = true;
+    let handle = s.handle.clone();
+    std::thread::spawn(move || {
+        let replaced = Db::open(&refresh::db_path()).and_then(|db| {
+            let (_, bundle_id) = ipa::info(&ipa)?;
+            match register::known(&db, &bundle_id)? {
+                Some(app) => register::replace(&db, &app, &ipa).map(|()| true),
+                None => Ok(false),
+            }
+        });
+        handle.update(move |s, _| {
+            s.adding = false;
+            match replaced {
+                Ok(true) => {}
+                Ok(false) => {
+                    let team = s.snap.roomiest().map(|a| a.team.clone());
+                    start_adding(s, AddTo::New { ipa, team });
+                }
+                Err(e) => s.error = Some(format!("{e:#}")),
+            }
+        });
+    });
+}
+
+/// Picks a new build for `app` and replaces its IPA off the UI thread.
+fn pick_replacement(s: &mut State, tx: &mut Tx, app: App) {
+    s.menu = None;
+    let options = FileDialogOptions { title: format!("Replace {}", app.name), ..Default::default() }.filter("IPA", &["ipa"]);
+    tx.open_file(options, move |s: &mut State, result, _| match result {
         Ok(Some(ipa)) => {
-            let team = s.snap.roomiest().map(|a| a.team.clone());
-            start_adding(s, AddTo::New { ipa, team });
+            s.error = None;
+            s.adding = true;
+            let handle = s.handle.clone();
+            std::thread::spawn(move || {
+                let result = Db::open(&refresh::db_path()).and_then(|db| register::replace(&db, &app, &ipa));
+                handle.update(|s, _| s.adding = false);
+                report(&handle, result);
+            });
         }
         Ok(None) => {}
         Err(e) => s.error = Some(e.to_string()),
@@ -323,13 +374,13 @@ fn detail(t: &Target, k: &Kit) -> (String, rune::Color) {
         (Some(Phase::Uninstalling), _) => ("Uninstalling…".into(), k.c.danger.fg),
         (None, None) if t.uninstall => ("Waiting to uninstall".into(), k.c.text_weak),
         _ if t.missing && !t.force => ("Deleted on device · not refreshing".into(), k.c.text_weak),
-        _ if t.force => ("Waiting to reinstall".into(), k.c.text_weak),
         (None, Some(e)) => {
             let retry_at = t.last_attempt.unwrap_or_default() + refresh::RETRY_AFTER.as_secs() as i64;
             let mins = (retry_at - now + 59) / 60;
             let retry = if mins > 0 { format!("retrying in {mins} min") } else { "retrying".into() };
             (format!("{} · {retry}", friendly(e)), k.c.danger.fg)
         }
+        _ if t.force => ("Waiting to reinstall".into(), k.c.text_weak),
         (None, None) => match (t.expires, t.last_attempt) {
             (None, _) => ("Waiting to install".into(), k.c.text_weak),
             (Some(_), Some(at)) => (format!("Refreshed {}", ago(now - at)), k.c.text_weak),
@@ -414,6 +465,7 @@ fn app_card(s: &State, app: &App, targets: &[&Target], k: &Kit, layer: &mut Vec<
         _ => format!("Uninstall {} from {} devices?", app.name, targets.len()),
     };
     let add_name = name.clone();
+    let replace_app = app.clone();
     let mut uninstall = MenuItem::new("Uninstall from all devices").danger(true);
     if !targets.is_empty() {
         uninstall = uninstall.on_select(move |s: &mut State| confirm_uninstall(s, app_id, None, uninstall_all.clone()));
@@ -422,6 +474,9 @@ fn app_card(s: &State, app: &App, targets: &[&Target], k: &Kit, layer: &mut Vec<
         .min_width(200.0)
         .item(MenuItem::new("Add device…").key("add-device").on_select(move |s: &mut State| {
             start_adding(s, AddTo::Existing { app_id, name: add_name.clone() })
+        }))
+        .item(MenuItem::new("Replace IPA…").key("replace-ipa").on_select_tx(move |s: &mut State, tx: &mut Tx| {
+            pick_replacement(s, tx, replace_app.clone())
         }))
         .item(MenuItem::new("Remove from Refill").on_select(move |s: &mut State| {
             with_db(s, |db| register::remove(db, app_id))
