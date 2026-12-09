@@ -292,6 +292,11 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Another connection to the same database, for use on another thread.
+    pub fn reopen(&self) -> anyhow::Result<Self> {
+        Self::open(Path::new(self.0.path().context("database has no file path")?))
+    }
+
     pub fn set_phase(&self, app_id: i64, udid: &str, phase: Phase) -> anyhow::Result<()> {
         self.0.execute(
             "UPDATE targets SET phase = ? WHERE app_id = ? AND udid = ?",

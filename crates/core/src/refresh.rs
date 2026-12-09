@@ -3,8 +3,9 @@
 //! the agent lock.
 
 use crate::db::{self, Db, Phase, Target};
-use crate::pipeline::Signer;
+use crate::pipeline::{Signed, Signer};
 use crate::{account, data_dir, device, profile, template};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
 use std::time::Duration;
@@ -45,7 +46,9 @@ pub fn signer<'a>(account: &'a account::Account, template: &'a Path) -> Signer<'
     }
 }
 
-/// Refreshes due targets (or all with `force`) on paired devices, one at a time.
+/// Refreshes due targets (or all with `force`) on paired devices. Uninstalls, provisioning and
+/// signing run one at a time, since they share Xcode's profile cache and the App ID budget.
+/// Installs then run in parallel across devices, one at a time per device.
 pub fn run(db: &Db, force: bool) -> anyhow::Result<Vec<Outcome>> {
     let now = db::now();
     let due: Vec<Target> = db.targets()?.into_iter().filter(|t| force || is_due(t, now)).collect();
@@ -57,6 +60,7 @@ pub fn run(db: &Db, force: bool) -> anyhow::Result<Vec<Outcome>> {
     let paired: Vec<String> = device::list()?.into_iter().map(|d| d.udid).collect();
 
     let mut outcomes = Vec::new();
+    let mut signed: BTreeMap<String, Vec<(Target, Signed)>> = BTreeMap::new();
     for t in due.into_iter().filter(|t| paired.contains(&t.udid)) {
         if t.uninstall {
             if let Err(e) = uninstall_one(db, &t) {
@@ -75,20 +79,30 @@ pub fn run(db: &Db, force: bool) -> anyhow::Result<Vec<Outcome>> {
             continue;
         }
         let result = match accounts.iter().find(|a| a.team == t.app.team) {
-            Some(a) => refresh_one(db, &signer(a, &template), &t),
+            Some(a) => sign_one(db, &signer(a, &template), &t),
             None => Err(anyhow::anyhow!("not signed in to team {} in Xcode", t.app.team)),
         };
-        match &result {
-            Ok(expires) => db.record_install(t.app.id, &t.udid, Ok(*expires))?,
-            Err(e) => db.record_install(t.app.id, &t.udid, Err(&format!("{e:#}")))?,
+        match result {
+            Ok(s) => signed.entry(t.udid.clone()).or_default().push((t, s)),
+            Err(e) => outcomes.push(record(db, t, Err(e))?),
         }
-        outcomes.push(Outcome { app: t.app.name, device: t.device_name, result: result.map(drop) });
     }
-    Ok(outcomes)
+
+    std::thread::scope(|scope| {
+        let mut devices = Vec::new();
+        for batch in signed.into_values() {
+            let db = db.reopen()?;
+            devices.push(scope.spawn(move || install_batch(db, batch)));
+        }
+        for d in devices {
+            outcomes.extend(d.join().expect("install thread panicked")?);
+        }
+        Ok(outcomes)
+    })
 }
 
-/// Signs and installs one target; returns the new expiry.
-fn refresh_one(db: &Db, signer: &Signer, t: &Target) -> anyhow::Result<i64> {
+/// Provisions and signs one target for its device.
+fn sign_one(db: &Db, signer: &Signer, t: &Target) -> anyhow::Result<Signed> {
     db.set_phase(t.app.id, &t.udid, Phase::Signing)?;
     let signed = signer.sign(t.app.ipa.as_ref(), &t.udid, &t.app.bundle_id, &|id| {
         check_app_id(db, signer.team, id)
@@ -99,9 +113,28 @@ fn refresh_one(db: &Db, signer: &Signer, t: &Target) -> anyhow::Result<i64> {
     if signed.bundle_ids[0] != t.app.bundle_id {
         db.set_bundle_id(t.app.id, &signed.bundle_ids[0])?;
     }
-    db.set_phase(t.app.id, &t.udid, Phase::Installing)?;
-    device::install(&t.udid, &signed.unpacked.app)?;
-    Ok(db::unix(signed.expires))
+    Ok(signed)
+}
+
+/// Installs signed targets that share a device, in order, on the calling thread.
+fn install_batch(db: Db, batch: Vec<(Target, Signed)>) -> anyhow::Result<Vec<Outcome>> {
+    batch
+        .into_iter()
+        .map(|(t, signed)| {
+            db.set_phase(t.app.id, &t.udid, Phase::Installing)?;
+            let result = device::install(&t.udid, &signed.unpacked.app).map(|()| db::unix(signed.expires));
+            record(&db, t, result)
+        })
+        .collect()
+}
+
+/// Records an install attempt's result (new expiry or error) and returns it for logging.
+fn record(db: &Db, t: Target, result: anyhow::Result<i64>) -> anyhow::Result<Outcome> {
+    match &result {
+        Ok(expires) => db.record_install(t.app.id, &t.udid, Ok(*expires))?,
+        Err(e) => db.record_install(t.app.id, &t.udid, Err(&format!("{e:#}")))?,
+    }
+    Ok(Outcome { app: t.app.name, device: t.device_name, result: result.map(drop) })
 }
 
 /// Marks installed targets whose app is no longer on the device (the user deleted it), and
