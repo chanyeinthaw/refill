@@ -339,18 +339,35 @@ fn expiry_value(t: &Target, k: &Kit) -> Option<El> {
     Some(text(label).font(k.ty.ui_medium).color(color))
 }
 
-/// A device error in a few words; known devicectl failures get plain names.
+/// A device error in a few words; known devicectl and xcodebuild failures get plain names.
 fn friendly(error: &str) -> String {
     let lower = error.to_lowercase();
     if ["not reachable", "error 4000", "unable to connect", "timed out", "offline"].iter().any(|p| lower.contains(p)) {
         return "Not reachable".into();
     }
+    // CoreDeviceError 10003 / RemotePairingError 1016: "…because the device was still locked."
+    if ["device was still locked", "device is locked", "not been unlocked", "error 10003"].iter().any(|p| lower.contains(p)) {
+        return "Device is locked".into();
+    }
     // iOS: "…reached the maximum number of installed apps using a free developer profile".
     if lower.contains("maximum number of installed apps") {
         return "Too many free apps on this device".into();
     }
-    let line = error.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim();
-    ["ERROR:", "error:"].iter().fold(line, |l, p| l.strip_prefix(p).unwrap_or(l)).trim().to_owned()
+    if lower.contains("no accounts:") || lower.contains("not signed in to team") {
+        return "Sign in to Xcode".into();
+    }
+    // `run()` prefixes command failures with `"{cmd:?} exited with ..."`; skip that header
+    // and prefer the actual tool error line underneath.
+    let lines: Vec<&str> = error.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let line = lines
+        .iter()
+        .copied()
+        .find(|l| l.starts_with("ERROR:") || l.starts_with("error:") || l.contains(": error:"))
+        .or_else(|| lines.iter().copied().find(|l| !l.contains(" exited with ")))
+        .or_else(|| lines.first().copied())
+        .unwrap_or_default();
+    let msg = line.split_once(": error:").map_or(line, |(_, rest)| rest);
+    ["ERROR:", "error:"].iter().fold(msg, |l, p| l.strip_prefix(p).unwrap_or(l)).trim().to_owned()
 }
 
 fn ago(secs: i64) -> String {
@@ -406,18 +423,32 @@ fn device_row(s: &State, t: &Target, k: &Kit, layer: &mut Vec<El>) -> El {
     let key = format!("t-{}-{}", t.app.id, t.udid);
     let (app_id, udid) = (t.app.id, t.udid.clone());
     let udid2 = udid.clone();
-    // Inert while busy; an uninstall in progress leaves nothing else to do.
-    let busy = t.phase.is_some() || t.force || t.uninstall;
+    // Disable while the agent is mid-flight, or while the same action is already queued to run
+    // on the next tick. Once an attempt fails into backoff, actions unlock so the user can retry
+    // immediately without waiting out the retry timer.
+    let active = t.phase.is_some();
+    let queued_install = t.force && t.last_error.is_none();
+    let queued_uninstall = t.uninstall && t.last_error.is_none();
     let mut reinstall = MenuItem::new("Reinstall now");
     let mut stop = MenuItem::new("Stop refreshing");
     let mut uninstall = MenuItem::new("Uninstall from device").key("uninstall").danger(true);
-    if !busy {
+    if !active && !queued_install && !t.uninstall {
         reinstall = reinstall.on_select(move |s: &mut State| with_db(s, |db| db.request_reinstall(app_id, &udid)));
+    } else {
+        reinstall = reinstall.state(Look::Disabled);
+    }
+    if !active {
         stop = stop.on_select(move |s: &mut State| {
             with_db(s, |db| db.remove_target(app_id, &udid2))
         });
+    } else {
+        stop = stop.state(Look::Disabled);
+    }
+    if !active && !queued_uninstall {
         let (udid, title) = (t.udid.clone(), format!("Uninstall {} from {}?", t.app.name, t.device_name));
         uninstall = uninstall.on_select(move |s: &mut State| confirm_uninstall(s, app_id, Some(udid.clone()), title.clone()));
+    } else {
+        uninstall = uninstall.state(Look::Disabled);
     }
     let actions = menu(s, &key, menu_button(s, &key, &icons::OUTLINE_DOTS, &format!("{} actions", t.device_name), k))
         .min_width(220.0)
@@ -469,6 +500,8 @@ fn app_card(s: &State, app: &App, targets: &[&Target], k: &Kit, layer: &mut Vec<
     let mut uninstall = MenuItem::new("Uninstall from all devices").danger(true);
     if !targets.is_empty() {
         uninstall = uninstall.on_select(move |s: &mut State| confirm_uninstall(s, app_id, None, uninstall_all.clone()));
+    } else {
+        uninstall = uninstall.state(Look::Disabled);
     }
     let actions = menu(s, &key, menu_button(s, &key, &icons::OUTLINE_DOTS, &format!("{} actions", app.name), k))
         .min_width(200.0)

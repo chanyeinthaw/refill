@@ -196,7 +196,8 @@ impl Db {
     /// `udid` for every device the app is on.
     pub fn request_uninstall(&self, app_id: i64, udid: Option<&str>) -> anyhow::Result<()> {
         self.0.execute(
-            "UPDATE targets SET uninstall = 1, force = 0 WHERE app_id = ?1 AND (?2 IS NULL OR udid = ?2)",
+            "UPDATE targets SET uninstall = 1, force = 0, last_error = NULL, last_attempt = NULL
+             WHERE app_id = ?1 AND (?2 IS NULL OR udid = ?2)",
             params![app_id, udid],
         )?;
         Ok(())
@@ -215,7 +216,7 @@ impl Db {
     /// stands until an install succeeds.
     pub fn request_reinstall(&self, app_id: i64, udid: &str) -> anyhow::Result<()> {
         self.0.execute(
-            "UPDATE targets SET force = 1, last_attempt = NULL WHERE app_id = ? AND udid = ?",
+            "UPDATE targets SET force = 1, last_error = NULL, last_attempt = NULL WHERE app_id = ? AND udid = ?",
             params![app_id, udid],
         )?;
         Ok(())
@@ -225,7 +226,7 @@ impl Db {
     pub fn replace_ipa(&self, app_id: i64, name: &str, ipa: &str) -> anyhow::Result<()> {
         self.0.execute("UPDATE apps SET name = ?, ipa = ? WHERE id = ?", params![name, ipa, app_id])?;
         self.0.execute(
-            "UPDATE targets SET force = 1, last_attempt = NULL WHERE app_id = ? AND uninstall = 0",
+            "UPDATE targets SET force = 1, last_error = NULL, last_attempt = NULL WHERE app_id = ? AND uninstall = 0",
             [app_id],
         )?;
         Ok(())
