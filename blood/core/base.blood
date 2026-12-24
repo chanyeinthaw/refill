@@ -1,0 +1,161 @@
+/// The pieces every module uses: one failure type, where Refill keeps its files, and running
+/// Apple's tools.
+namespace refill
+
+/// Why an operation failed, in words for the user. The first line says what was being done.
+@derive(Eq, Show)
+pub struct Failure { pub message: str }
+
+/// Fails with `message`.
+pub fn bail(message: str) fails { Failure } { fail Failure { message: message.clone() } }
+
+/// A filesystem or process failure as a [[Failure]] naming the path.
+pub fn io(e: std.sys.IoError) -> Failure {
+    let why = match e.kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid path"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected end of file"
+        .WouldBlock => "busy"
+        .Other { code } => "error ${code}"
+    }
+    Failure { message: "${e.path}: ${why}" }
+}
+
+/// Where things live. A service so a worker thread can read it without touching the environment.
+pub shareable service Paths {
+    /// The user's home directory.
+    fn home() -> str
+    /// The database, stored IPAs, icons, the template project and set-aside profiles.
+    fn data() -> str
+    /// The parent of scratch directories.
+    fn temp() -> str
+}
+
+pub layer Paths.At(move home: str, move data: str, move temp: str): Paths {
+    fn home() -> str { home.clone() }
+    fn data() -> str { data.clone() }
+    fn temp() -> str { temp.clone() }
+}
+
+/// `~/Library/Application Support/Refill Blood`, or `REFILL_DATA_DIR` when set.
+pub fn data_dir(home: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var("REFILL_DATA_DIR") ?? "$home/Library/Application Support/Refill Blood"
+}
+
+/// Unix seconds now.
+pub fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Whether anything is at `path`; a path that can't be read counts as absent.
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// The part of `path` after its last `/`.
+pub fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// The part of `path` before its last `/`.
+pub fn parent(path: str) -> str { std.path.parent(path) ?? "/" }
+
+pub fn make_dir(path: str) needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.make_dir_all(path) catch { e => fail io(e) }
+}
+
+pub fn remove_file(path: str) needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.remove(path) catch { e => fail io(e) }
+}
+
+pub fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.read(path) catch { e => fail io(e) }
+}
+
+pub fn write_file(path: str, text: [u8]) needs { std.sys.Fs } fails { Failure } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(text)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move bytes)) catch { e => fail io(e) }
+}
+
+pub fn copy_file(from: str, to: str) needs { std.sys.Fs } fails { Failure } {
+    let _ = std.sys.Fs.copy_file(from, to) catch { e => fail io(e) }
+}
+
+pub fn list_dir(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.list(path) catch { e => fail io(e) }
+}
+
+/// Makes a private scratch directory. The caller removes it with [[drop_dir]].
+pub fn scratch() -> str needs { std.sys.Fs, Paths } fails { Failure } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("refill")
+    let path = std.path.join(Paths.temp(), "refill-${pid}-${nonce}")
+    std.sys.Fs.create_dir_mode(path, 0o700) catch { e => fail io(e) }
+    path
+}
+
+/// Removes a scratch directory; a leftover in the temp folder is harmless.
+pub fn drop_dir(path: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(path) ?? () }
+
+/// A finished command: whether it exited zero, and what it wrote.
+pub struct Finished {
+    pub ok: bool
+    pub status: str
+    pub out: Vec<u8>
+    pub err: str
+}
+
+/// Runs `program` to completion, whatever its exit status.
+pub fn try_run(program: str, args: [str]) -> Finished needs { std.sys.Process } fails { Failure } {
+    let cmd = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    let done = std.sys.run_bytes(cmd, 0) catch { e => fail io(e) }
+    let status = match done.status {
+        .Code { code } => "exit status: ${code}"
+        .Signal { number } => "signal: ${number}"
+        .Unknown => "unknown status"
+    }
+    Finished {
+        ok: done.status == .Code { code: 0 }
+        status
+        out: done.stdout.clone()
+        err: std.text.from_utf8_lossy(done.stderr)
+    }
+}
+
+/// Runs `program` and returns its stdout. A non-zero exit fails with everything it wrote.
+pub fn run(program: str, args: [str]) -> Vec<u8> needs { std.sys.Process } fails { Failure } {
+    let done = try_run(program, args)?
+    if !done.ok {
+        let line = "\"$program\""
+        for a in args { line.push(" \"$a\"") }
+        let out = std.text.from_utf8_lossy(done.out)
+        bail("$line exited with ${done.status}\n${done.err.trim()}\n${out.trim()}")?
+    }
+    done.out
+}
+
+/// [[run]], with stdout as text.
+pub fn run_text(program: str, args: [str]) -> str needs { std.sys.Process } fails { Failure } {
+    std.text.from_utf8_lossy(run(program, args)?)
+}
+
+/// The text of `s` after `prefix`, if it starts with it.
+pub fn after(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) { .Some(s[prefix.len()..].clone()) } else { .None }
+}
+
+/// Everything after the first `sep` in `s`.
+pub fn after_first(s: str, sep: str) -> Option<str> {
+    let at = s.find(sep) catch { NotFound => return .None }
+    .Some(s[at + sep.len()..].clone())
+}
+
+/// `s` without a trailing `suffix`, if it has one.
+pub fn before_suffix(s: str, suffix: str) -> Option<str> {
+    if s.ends_with(suffix) { .Some(s[..s.len() - suffix.len()].clone()) } else { .None }
+}

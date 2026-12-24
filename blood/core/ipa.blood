@@ -1,0 +1,111 @@
+/// IPAs and the bundles inside them.
+namespace refill
+
+/// An app or app extension: something that gets its own profile and entitlements.
+pub struct Bundle {
+    pub path: str
+    pub bundle_id: str
+}
+
+/// `CFBundleIdentifier` of the Info.plist at `path`, binary or XML.
+priv fn read_bundle_id(path: str) -> str needs { std.sys.Process } fails { Failure } {
+    run_text("/usr/bin/plutil", ["-extract", "CFBundleIdentifier", "raw", "-o", "-", path.clone()])?.trim()
+}
+
+priv fn read_bundle(path: str) -> Bundle needs { std.sys.Process } fails { Failure } {
+    Bundle { path: path.clone(), bundle_id: read_bundle_id("$path/Info.plist")? }
+}
+
+/// Extracts an IPA into `dir` with `ditto`, strips AppleDouble files and extended attributes
+/// (`._*` files make installs fail), and returns the path of its `.app`.
+pub fn unpack(ipa: str, dir: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let _ = run("/usr/bin/ditto", ["-x", "-k", "--norsrc", ipa.clone(), dir.clone()])?
+    std.sys.Fs.remove_tree("$dir/__MACOSX") catch { e => fail io(e) }
+    strip_apple_double(dir)?
+    let _ = run("/usr/bin/xattr", ["-cr", dir.clone()])?
+
+    let payload = "$dir/Payload"
+    if !exists(payload) { bail("$ipa has no Payload/")? }
+    let apps: Vec<str> = []
+    for e in list_dir(payload)? { if e.name.ends_with(".app") { apps.push(e.name.clone()) } }
+    if apps.len() != 1 { bail("expected one .app in Payload/, found ${apps.len()}")? }
+    "$payload/${apps[0]}"
+}
+
+priv fn strip_apple_double(dir: str) needs { std.sys.Fs } fails { Failure } {
+    for e in list_dir(dir)? {
+        let path = "$dir/${e.name}"
+        if e.name.starts_with("._") {
+            remove_file(path)?
+        } else if e.kind is .Dir {
+            strip_apple_double(path)?
+        }
+    }
+}
+
+/// The app followed by its extensions (`PlugIns/*.appex`, `Extensions/*.appex`).
+pub fn bundles(app: str) -> Vec<Bundle> needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let all: Vec<Bundle> = [read_bundle(app)?]
+    for sub in ["PlugIns", "Extensions"] {
+        let dir = "$app/$sub"
+        if !exists(dir) { continue }
+        for e in list_dir(dir)? {
+            if e.name.ends_with(".appex") { all.push(read_bundle("$dir/${e.name}")?) }
+        }
+    }
+    all
+}
+
+/// Rewrites `CFBundleIdentifier` in the app and every extension, replacing the `from` prefix with
+/// `to` (extensions must stay prefixed by the app's ID).
+pub fn rename_bundles(app: str, from: str, to: str) needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    for b in bundles(app)? {
+        let .Some(rest) = after(b.bundle_id, from) else {
+            fail Failure { message: "${b.bundle_id} is not prefixed by $from" }
+        }
+        let _ = run("/usr/bin/plutil",
+            ["-replace", "CFBundleIdentifier", "-string", "$to$rest", "${b.path}/Info.plist"])?
+    }
+}
+
+/// The paths of files directly inside `Payload/<name>.app` in a zip listing.
+pub fn app_files(listing: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in listing.lines() {
+        let parts = line.split("/")
+        if parts.len() == 3 && parts[0] == "Payload" && parts[1].ends_with(".app") && parts[2] != "" {
+            found.push(line.clone())
+        }
+    }
+    found
+}
+
+/// The app's name and bundle ID.
+@derive(Eq)
+pub struct IpaInfo {
+    pub name: str
+    pub bundle_id: str
+}
+
+/// Reads an IPA's name and bundle ID without unpacking it.
+pub fn ipa_info(ipa: str) -> IpaInfo needs { std.sys.Process, std.sys.Fs, Paths } fails { Failure } {
+    let plists: Vec<str> = []
+    for f in app_files(run_text("/usr/bin/unzip", ["-Z1", ipa.clone()])?) {
+        if f.ends_with("/Info.plist") { plists.push(f.clone()) }
+    }
+    if plists.len() != 1 { bail("$ipa isn't an IPA with one app in Payload/")? }
+
+    let dir = scratch()?
+    defer drop_dir(dir)
+    write_file("$dir/Info.plist", run("/usr/bin/unzip", ["-p", ipa.clone(), zip_literal(plists[0])])?)?
+    let folder = plists[0].split("/")[1].clone()
+    IpaInfo {
+        name: before_suffix(folder, ".app") ?? folder
+        bundle_id: read_bundle_id("$dir/Info.plist")?
+    }
+}
+
+/// `unzip` reads member names as patterns; this escapes the ones that mean something.
+pub fn zip_literal(name: str) -> str {
+    name.replace("\\", "\\\\").replace("[", "\\[").replace("*", "\\*").replace("?", "\\?")
+}

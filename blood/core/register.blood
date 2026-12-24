@@ -1,0 +1,82 @@
+/// Adding, replacing and removing apps.
+namespace refill
+
+/// Forgets an app entirely: its targets, history, the IPA Refill copied in (never a user's
+/// original) and its icon. Doesn't touch devices.
+pub fn remove_app(db: Db, app_id: i64) needs { Sql, std.sys.Fs, Paths } fails { Failure } {
+    let ipa = db.remove_app(app_id)?
+    if ipa.starts_with("${Paths.data()}/") && exists(ipa) { remove_file(ipa)? }
+    let icon = icon_path(app_id)
+    if exists(icon) { remove_file(icon)? }
+}
+
+/// The registered app an IPA with `bundle_id` belongs to.
+pub fn known_app(db: Db, bundle_id: str) -> Option<App> needs { Sql } fails { Failure } {
+    for a in db.apps()? { if is_app(a, bundle_id) { return .Some(a.clone()) } }
+    .None
+}
+
+/// Whether `bundle_id` is `app`'s, either as is or as Refill renamed it for the app's team.
+pub fn is_app(app: App, bundle_id: str) -> bool {
+    app.bundle_id == bundle_id || app.bundle_id == renamed(bundle_id, app.team)
+}
+
+/// Registers an unsigned IPA (copied into Refill's data dir so the source can move), signed by
+/// `team`, and targets it at the devices in `udids`. An IPA for an app Refill already keeps
+/// replaces it (see [[replace_app]]) and keeps its original team. Returns the app's name.
+pub fn register_app(db: Db, source: str, team: str, udids: [str]) -> str
+    needs { Sql, std.sys.Process, std.sys.Fs, Paths } fails { Failure } {
+    let paired = devices()?
+    let chosen: Vec<Device> = []
+    for udid in udids {
+        let before = chosen.len()
+        for d in paired { if d.udid == udid { chosen.push(d.clone()) } }
+        if chosen.len() == before { bail("$udid is not a paired device")? }
+    }
+    let info = ipa_info(source)?
+    let app_id = if known_app(db, info.bundle_id)? is .Some(app) {
+        replace_app(db, app, source)?
+        app.id
+    } else {
+        let stored = store_ipa(source, info.bundle_id)?
+        let id = db.add_app(info.name, stored, info.bundle_id, team)?
+        // An IPA without a loose icon PNG still registers.
+        let _ = extract_icon(stored, icon_path(id))?
+        id
+    }
+    add_devices(db, app_id, chosen)?
+    info.name
+}
+
+/// Keeps the app on each of `chosen`.
+pub fn add_devices(db: Db, app_id: i64, chosen: [Device]) needs { Sql } fails { Failure } {
+    for d in chosen {
+        db.add_target(app_id, d.udid, d.name)?
+        db.update_device(d.udid, d.name, d.kind)?
+    }
+}
+
+/// Swaps `app`'s IPA for an updated build of the same app and reinstalls it on every device.
+pub fn replace_app(db: Db, app: App, source: str)
+    needs { Sql, std.sys.Process, std.sys.Fs, Paths } fails { Failure } {
+    let info = ipa_info(source)?
+    if !is_app(app, info.bundle_id) {
+        bail("${info.name} is ${info.bundle_id}, not ${app.bundle_id}")?
+    }
+    let stored = store_ipa(source, info.bundle_id)?
+    let icon = icon_path(app.id)
+    if exists(icon) { remove_file(icon)? }
+    let _ = extract_icon(stored, icon)?
+    db.replace_ipa(app.id, info.name, stored)?
+}
+
+/// Copies an IPA into Refill's data dir, atomically so the agent never reads half a file.
+priv fn store_ipa(source: str, bundle_id: str) -> str needs { std.sys.Fs, Paths } fails { Failure } {
+    let dir = "${Paths.data()}/ipas"
+    make_dir(dir)?
+    let stored = "$dir/$bundle_id.ipa"
+    let partial = "$stored.partial"
+    copy_file(source, partial)?
+    std.sys.Fs.rename(partial, stored) catch { e => fail io(e) }
+    stored
+}

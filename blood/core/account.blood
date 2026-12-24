@@ -1,0 +1,73 @@
+/// Signing accounts, discovered from the keychain. Signing in happens in Xcode (Settings →
+/// Accounts); each Apple Development certificate Xcode creates there carries its team ID.
+namespace refill
+
+@derive(Eq)
+pub struct Account {
+    /// Development team ID, e.g. `ABCDE12345`.
+    pub team: str
+    /// The Apple ID from the certificate name, e.g. `you@example.com`.
+    pub name: str
+    /// The certificate's SHA-1, passed to `codesign -s`.
+    pub identity: str
+}
+
+/// Valid Apple Development identities, one per team.
+pub fn accounts() -> Vec<Account> needs { std.sys.Process, std.sys.Fs, Paths } fails { Failure } {
+    let found = run_text("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning"])?
+    let list: Vec<Account> = []
+    for line in found.lines() {
+        let .Some((sha, cert)) = parse_identity(line) else { continue }
+        let team = team_of(sha, cert)?
+        if list.any({ a => a.team == team }) { continue }
+        list.push(Account { team, name: apple_id(cert), identity: sha })
+    }
+    list
+}
+
+/// The SHA-1 and certificate name in `  1) <SHA-1> "Apple Development: you@example.com (ABCDE12345)"`.
+pub fn parse_identity(line: str) -> Option<(str, str)> {
+    let .Some(rest) = after_first(line, ") ") else { return .None }
+    let .Some(quoted) = after_first(rest, " ") else { return .None }
+    let sha = rest[..rest.len() - quoted.len() - 1].clone()
+    let cert = quoted.replace("\"", "")
+    if cert.starts_with("Apple Development:") { .Some((sha, cert)) } else { .None }
+}
+
+/// `you@example.com` from `Apple Development: you@example.com (ABCDE12345)`.
+pub fn apple_id(cert: str) -> str {
+    let .Some(name) = after(cert, "Apple Development:") else { return cert.clone() }
+    let parts = name.split(" (")
+    let tail: u64 = if parts.len() > 1 { parts[parts.len() - 1].len() + 2 } else { 0 }
+    name[..name.len() - tail].trim().clone()
+}
+
+/// Finds `team` among `list`, or fails asking the user to sign in.
+pub fn account_for(list: [Account], team: str) -> Account fails { Failure } {
+    for a in list { if a.team == team { return a.clone() } }
+    fail Failure { message: "not signed in to team $team in Xcode" }
+}
+
+/// Reads the team ID (the subject's OU) from the certificate with this SHA-1.
+priv fn team_of(sha: str, cert: str) -> str needs { std.sys.Process, std.sys.Fs, Paths } fails { Failure } {
+    let certs = run_text("/usr/bin/security", ["find-certificate", "-a", "-Z", "-p", "-c", cert.clone()])?
+    // Blocks of `SHA-1 hash: <hex>` followed by a PEM certificate.
+    let pem = ""
+    for block in certs.split("SHA-1 hash: ") {
+        if !block.starts_with(sha) { continue }
+        if after_first(block, "-----BEGIN") is .Some(body) { pem = "-----BEGIN$body" }
+    }
+    if pem == "" { bail("certificate $sha not in keychain")? }
+
+    let dir = scratch()?
+    defer drop_dir(dir)
+    write_file("$dir/cert.pem", pem)?
+    let subject = run_text("/usr/bin/openssl",
+        ["x509", "-noout", "-subject", "-nameopt", "multiline", "-in", "$dir/cert.pem"])?
+    for line in subject.lines() {
+        if after(line.trim(), "organizationalUnitName") is .Some(v) {
+            return v.replace("=", "").trim()
+        }
+    }
+    fail Failure { message: "certificate $sha has no team (OU)" }
+}

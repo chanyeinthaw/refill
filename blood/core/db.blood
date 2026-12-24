@@ -1,0 +1,283 @@
+/// SQLite state shared by the agent and the UI. Times are Unix seconds.
+namespace refill
+
+/// Free accounts may register this many new App IDs per rolling 7 days (extensions count).
+pub const APP_ID_LIMIT: i64 = 10
+priv const WEEK: i64 = 604_800
+
+/// `apps`, `targets`, `installs` and `app_ids`. `user_version` 6 is the schema of the Rust Refill,
+/// so either app can open the other's database.
+priv const SCHEMA_VERSION: i64 = 6
+
+@derive(Eq)
+pub struct App {
+    pub id: i64
+    pub name: str
+    pub ipa: str
+    /// The ID the app is signed as; starts as the IPA's own and changes if renamed.
+    pub bundle_id: str
+    /// The development team (account) the app is signed with.
+    pub team: str
+}
+
+@derive(Eq)
+pub struct Target {
+    pub app: App
+    pub udid: str
+    pub device_name: str
+    /// "iPhone", "iPad", …; empty until the device has been listed.
+    pub device_kind: str
+    /// Profile expiry of the latest successful install, if any.
+    pub expires: Option<i64>
+    pub last_error: Option<str>
+    /// When the agent last tried this target, successful or not.
+    pub last_attempt: Option<i64>
+    /// What the agent is doing to this target right now, if anything.
+    pub phase: Option<Phase>
+    /// Reinstall on the next tick even if not due ("Reinstall now").
+    pub force: bool
+    /// Uninstall from the device on the next tick, then forget the target.
+    pub uninstall: bool
+    /// The app was installed but is gone from the device: the user deleted it. Not refreshed
+    /// until "Reinstall now".
+    pub missing: bool
+}
+
+/// A step of a refresh in progress, shown live in the UI.
+@derive(Copy, Eq)
+pub enum Phase { Signing, Installing, Uninstalling }
+
+priv fn phase_name(p: Phase) -> str {
+    match p {
+        .Signing => "signing"
+        .Installing => "installing"
+        .Uninstalling => "uninstalling"
+    }
+}
+
+priv fn parse_phase(s: Option<str>) -> Option<Phase> {
+    let .Some(name) = s else { return .None }
+    if name == "signing" { return .Some(.Signing) }
+    if name == "installing" { return .Some(.Installing) }
+    if name == "uninstalling" { return .Some(.Uninstalling) }
+    .None
+}
+
+pub fn db_path() -> str needs { Paths } { "${Paths.data()}/refill.db" }
+
+/// Opens Refill's database, creating or migrating it as needed.
+pub fn Db.open(path: str) -> Db needs { Sql } fails { Failure } {
+    let db = Db.connect(path)?
+    errdefer Db.close(move db)
+    migrate(db)?
+    db
+}
+
+priv fn migrate(db: Db) needs { Sql } fails { Failure } {
+    db.script("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?
+    let version = db.query_int("PRAGMA user_version", [])?
+    if version >= SCHEMA_VERSION { return }
+    if version != 0 { bail("the database has an unsupported version ($version)")? }
+    // One transaction, checked again under the write lock: the app and the CLI may both be first.
+    db.script("BEGIN IMMEDIATE")?
+    errdefer rollback(db)
+    if db.query_int("PRAGMA user_version", [])? == 0 { db.script(SCHEMA)? }
+    db.script("COMMIT")?
+}
+
+priv fn rollback(db: Db) needs { Sql } { db.script("ROLLBACK") ?? () }
+
+priv const SCHEMA: str = "
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE apps (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    ipa TEXT NOT NULL,
+    bundle_id TEXT NOT NULL UNIQUE,
+    team TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE targets (
+    app_id INTEGER NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+    udid TEXT NOT NULL,
+    device_name TEXT NOT NULL,
+    expires INTEGER,
+    last_error TEXT,
+    last_attempt INTEGER,
+    phase TEXT,
+    force INTEGER NOT NULL DEFAULT 0,
+    device_kind TEXT NOT NULL DEFAULT '',
+    uninstall INTEGER NOT NULL DEFAULT 0,
+    missing INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (app_id, udid)
+);
+CREATE TABLE app_ids (
+    bundle_id TEXT PRIMARY KEY,
+    registered_at INTEGER NOT NULL,
+    team TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE installs (
+    app_id INTEGER NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+    udid TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    error TEXT
+);
+PRAGMA user_version = 6;"
+
+/// Changes whenever another connection commits. Cheap; lets the UI reload only on change.
+pub fn Db.data_version(db: Db) -> i64 needs { Sql } fails { Failure } {
+    db.query_int("PRAGMA data_version", [])?
+}
+
+pub fn Db.add_app(db: Db, name: str, ipa: str, bundle_id: str, team: str) -> i64 needs { Sql } fails { Failure } {
+    db.exec("INSERT INTO apps (name, ipa, bundle_id, team) VALUES (?, ?, ?, ?)",
+        [.Text(name.clone()), .Text(ipa.clone()), .Text(bundle_id.clone()), .Text(team.clone())])?
+    db.last_id()
+}
+
+/// Updates a device's name and kind on every target, only writing when something changed
+/// (a write wakes every window's reload).
+pub fn Db.update_device(db: Db, udid: str, name: str, kind: str) needs { Sql } fails { Failure } {
+    db.exec("UPDATE targets SET device_name = ?2, device_kind = ?3
+             WHERE udid = ?1 AND (device_name != ?2 OR device_kind != ?3)",
+        [.Text(udid.clone()), .Text(name.clone()), .Text(kind.clone())])?
+}
+
+/// Asks the agent to uninstall the app from the device, then forget the target. Pass no `udid`
+/// for every device the app is on.
+pub fn Db.request_uninstall(db: Db, app_id: i64, udid: Option<str>) needs { Sql } fails { Failure } {
+    let device: Arg = match udid {
+        .Some(u) => .Text(u.clone())
+        .None => .Null
+    }
+    db.exec("UPDATE targets SET uninstall = 1, force = 0, last_error = NULL, last_attempt = NULL
+             WHERE app_id = ?1 AND (?2 IS NULL OR udid = ?2)", [.Int(app_id), move device])?
+}
+
+/// Records whether an installed app was found deleted from its device.
+pub fn Db.set_missing(db: Db, app_id: i64, udid: str, missing: bool) needs { Sql } fails { Failure } {
+    db.exec("UPDATE targets SET missing = ?1 WHERE app_id = ?2 AND udid = ?3 AND missing != ?1",
+        [.Int(if missing { 1 } else { 0 }), .Int(app_id), .Text(udid.clone())])?
+}
+
+/// Asks the agent to reinstall now, skipping the due check and any retry wait. The request stands
+/// until an install succeeds.
+pub fn Db.request_reinstall(db: Db, app_id: i64, udid: str) needs { Sql } fails { Failure } {
+    db.exec("UPDATE targets SET force = 1, last_error = NULL, last_attempt = NULL WHERE app_id = ? AND udid = ?",
+        [.Int(app_id), .Text(udid.clone())])?
+}
+
+/// Points the app at a new IPA and reinstalls it on every device it's kept on.
+pub fn Db.replace_ipa(db: Db, app_id: i64, name: str, ipa: str) needs { Sql } fails { Failure } {
+    db.exec("UPDATE apps SET name = ?, ipa = ? WHERE id = ?",
+        [.Text(name.clone()), .Text(ipa.clone()), .Int(app_id)])?
+    db.exec("UPDATE targets SET force = 1, last_error = NULL, last_attempt = NULL WHERE app_id = ? AND uninstall = 0",
+        [.Int(app_id)])?
+}
+
+/// Stops keeping the app on one device. The app stays registered, even with no devices.
+pub fn Db.remove_target(db: Db, app_id: i64, udid: str) needs { Sql } fails { Failure } {
+    db.exec("DELETE FROM targets WHERE app_id = ? AND udid = ?", [.Int(app_id), .Text(udid.clone())])?
+}
+
+/// Every registered app, by name, including ones on no device.
+pub fn Db.apps(db: Db) -> Vec<App> needs { Sql } fails { Failure } {
+    db.query<App>("SELECT id, name, ipa, bundle_id, team FROM apps ORDER BY name, id", []) { r => read_app(r) }?
+}
+
+priv fn read_app(r: Row) -> App needs { Sql } {
+    App { id: r.int(0), name: r.text(1), ipa: r.text(2), bundle_id: r.text(3), team: r.text(4) }
+}
+
+/// Forgets an app and its targets and history. Returns its stored IPA path.
+pub fn Db.remove_app(db: Db, app_id: i64) -> str needs { Sql } fails { Failure } {
+    let ipas = db.query<str>("SELECT ipa FROM apps WHERE id = ?", [.Int(app_id)]) { r => r.text(0) }?
+    if ipas.is_empty() { bail("the app is already removed")? }
+    db.exec("DELETE FROM apps WHERE id = ?", [.Int(app_id)])?
+    ipas[0].clone()
+}
+
+pub fn Db.set_bundle_id(db: Db, app_id: i64, bundle_id: str) needs { Sql } fails { Failure } {
+    db.exec("UPDATE apps SET bundle_id = ? WHERE id = ?", [.Text(bundle_id.clone()), .Int(app_id)])?
+}
+
+/// Targets the app at a device. The free-account limit on apps per device isn't checked here: only
+/// the device knows its count (it refuses the install when full).
+pub fn Db.add_target(db: Db, app_id: i64, udid: str, device_name: str) needs { Sql } fails { Failure } {
+    db.exec("INSERT OR IGNORE INTO targets (app_id, udid, device_name) VALUES (?, ?, ?)",
+        [.Int(app_id), .Text(udid.clone()), .Text(device_name.clone())])?
+}
+
+pub fn Db.targets(db: Db) -> Vec<Target> needs { Sql } fails { Failure } {
+    db.query<Target>("SELECT a.id, a.name, a.ipa, a.bundle_id, a.team, t.udid, t.device_name, t.expires,
+                t.last_error, t.last_attempt, t.phase, t.force, t.device_kind, t.uninstall, t.missing
+         FROM targets t JOIN apps a ON a.id = t.app_id ORDER BY a.name, t.udid", []) { r =>
+        Target {
+            app: read_app(r)
+            udid: r.text(5)
+            device_name: r.text(6)
+            expires: r.opt_int(7)
+            last_error: r.opt_text(8)
+            last_attempt: r.opt_int(9)
+            phase: parse_phase(r.opt_text(10))
+            force: r.bool(11)
+            device_kind: r.text(12)
+            uninstall: r.bool(13)
+            missing: r.bool(14)
+        }
+    }?
+}
+
+pub fn Db.set_phase(db: Db, app_id: i64, udid: str, phase: Phase) needs { Sql } fails { Failure } {
+    db.exec("UPDATE targets SET phase = ? WHERE app_id = ? AND udid = ?",
+        [.Text(phase_name(phase)), .Int(app_id), .Text(udid.clone())])?
+}
+
+/// Clears phases left behind by an agent that stopped mid-refresh.
+pub fn Db.clear_phases(db: Db) needs { Sql } fails { Failure } {
+    db.exec("UPDATE targets SET phase = NULL WHERE phase IS NOT NULL", [])?
+}
+
+/// Records an install attempt and ends its phase: success updates the expiry and settles a
+/// reinstall request, failure keeps both.
+pub fn Db.record_install(db: Db, app_id: i64, udid: str, result: Result<i64, Failure>)
+    needs { Sql, std.sys.Clock } fails { Failure } {
+    let at = now()
+    let expires: Arg = match result {
+        .Ok(e) => .Int(e)
+        .Err(_) => .Null
+    }
+    let error: Arg = match result {
+        .Ok(_) => .Null
+        .Err(e) => .Text(e.message.clone())
+    }
+    db.exec("INSERT INTO installs (app_id, udid, at, error) VALUES (?, ?, ?, ?)",
+        [.Int(app_id), .Text(udid.clone()), .Int(at), error.clone()])?
+    db.exec("UPDATE targets SET expires = COALESCE(?3, expires), last_error = ?4, last_attempt = ?5,
+                    phase = NULL, force = force AND ?3 IS NULL, missing = missing AND ?3 IS NULL
+             WHERE app_id = ?1 AND udid = ?2",
+        [.Int(app_id), .Text(udid.clone()), move expires, move error, .Int(at)])?
+}
+
+/// Refuses a bundle ID that would be a new App ID past `team`'s weekly budget. IDs Xcode already
+/// has profiles for predate Refill and are recorded as free.
+pub fn Db.check_app_id(db: Db, team: str, bundle_id: str)
+    needs { Sql, Paths, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+    if any_cached(team, bundle_id)? { db.record_app_id(team, bundle_id, 0)? }
+    let known = db.query_int("SELECT COUNT(*) FROM app_ids WHERE bundle_id = ?", [.Text(bundle_id.clone())])? > 0
+    if !known && db.app_ids_used(team)? >= APP_ID_LIMIT {
+        bail("registering $bundle_id would exceed $APP_ID_LIMIT new App IDs this week")?
+    }
+}
+
+/// Records an App ID registered at `at`; existing records keep their original time. Use 0 for IDs
+/// that predate Refill so they never count against the weekly budget.
+pub fn Db.record_app_id(db: Db, team: str, bundle_id: str, at: i64) needs { Sql } fails { Failure } {
+    db.exec("INSERT OR IGNORE INTO app_ids (bundle_id, registered_at, team) VALUES (?, ?, ?)",
+        [.Text(bundle_id.clone()), .Int(at), .Text(team.clone())])?
+}
+
+/// New App IDs `team` registered in the last 7 days.
+pub fn Db.app_ids_used(db: Db, team: str) -> i64 needs { Sql, std.sys.Clock } fails { Failure } {
+    db.query_int("SELECT COUNT(*) FROM app_ids WHERE team = ? AND registered_at > ?",
+        [.Text(team.clone()), .Int(now() - WEEK)])?
+}

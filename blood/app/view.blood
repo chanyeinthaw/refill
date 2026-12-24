@@ -1,0 +1,405 @@
+/// The window: a toolbar, then each app with the devices it's kept on. Always light.
+namespace app
+
+/// Height of the toolbar, which doubles as the title bar.
+pub const TOOLBAR: f32 = 52.0
+/// Width at the toolbar's right end that belongs to its controls and doesn't drag the window.
+pub const CONTROLS: f32 = 190.0
+
+priv const TEXT: u32 = 0x171717
+priv const WEAK: u32 = 0x8f8f8f
+priv const ICON: u32 = 0x3a3a3a
+priv const ACCENT: u32 = 0x3b5cf6
+priv const WARNING: u32 = 0xb07d12
+priv const DANGER: u32 = 0xb82d35
+priv const DANGER_BG: u32 = 0xfceceb
+priv const CONTRAST: u32 = 0x242424
+priv const LINE: u32 = 0xdbdbdb
+priv const LAYER: u32 = 0xf2f2f2
+priv const WHITE: u32 = 0xffffff
+
+/// Where a device row's text starts: row padding, glyph column, gap. Dividers start here.
+priv const ROW_TEXT_INSET: f32 = 48.0
+
+priv fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+priv fn tint(alpha: f32) -> ui.Color { ui.Color.from_rgb(0, alpha) }
+
+priv fn tone_color(t: Tone) -> u32 {
+    match t {
+        .Strong => TEXT
+        .Weak => WEAK
+        .Accent => ACCENT
+        .Warning => WARNING
+        .Danger => DANGER
+    }
+}
+
+priv fn font(size: f32, medium: bool) -> ui.Font {
+    ui.Font.sized(size, if medium { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+}
+
+/// A 13 pt (or 11 pt when `small`) line of text that hugs its content.
+priv fn words(mut v: ui.View<Msg>, key: str, text: str, small: bool, medium: bool, color: u32) {
+    let st = v.style(ui.Style { font: font(if small { 11.0 } else { 13.0 }, medium), color: .Some(ink(color)) })
+    v.text(key, text, st)
+}
+
+/// Like [[words]], but takes the width it's given and is cut with an ellipsis.
+priv fn cut_words(mut v: ui.View<Msg>, key: str, text: str, small: bool, medium: bool, color: u32) {
+    let st = v.style(ui.Style { font: font(if small { 11.0 } else { 13.0 }, medium), color: .Some(ink(color)) })
+    v.text_box(key, text.replace("\n", " "), .Fill, .Fixed(if small { 14.0 } else { 18.0 }), st)
+}
+
+@derive(Copy, Eq)
+priv enum Look { Contrast, Ghost, Danger }
+
+priv fn action(mut v: ui.View<Msg>, key: str, label: str, look: Look, enabled: bool, move msg: Msg) {
+    let bg = match look {
+        .Contrast => ink(CONTRAST)
+        .Ghost => tint(0.0)
+        .Danger => ink(DANGER)
+    }
+    let hover = match look {
+        .Contrast => ink(0x3a3a3a)
+        .Ghost => tint(0.05)
+        .Danger => ink(0xa3262d)
+    }
+    let st = ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        color: .Some(ink(if look == .Ghost { TEXT } else { WHITE }))
+        bg: .Some(bg)
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 5.0)
+    }
+    if enabled {
+        let id = v.style(ui.Style { hover_bg: .Some(hover), pressed_bg: .Some(hover), ..st })
+        v.button_box(key, label, .Hug, .Fixed(28.0), id, move msg)
+    } else {
+        // A text node paints no background, so the disabled look is a box around one.
+        let id = v.style(ui.Style { opacity: 0.4, ..st })
+        v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: id }) { mut v =>
+            v.describe(ui.DISABLED, "")
+            words(mut v, "label", label, false, true, if look == .Ghost { TEXT } else { WHITE })
+        }
+    }
+}
+
+/// A square button showing an SF Symbol, named `label` for screen readers.
+priv fn icon_action(mut v: ui.View<Msg>, key: str, label: str, symbol: str, enabled: bool, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0) }) { mut v =>
+        if enabled {
+            let st = v.style(ui.Style {
+                font: ui.Font.sized(0.0, 0), radius: 6.0, pad: ui.Insets.zero()
+                bg: .Some(tint(0.0)), hover_bg: .Some(tint(0.05)), pressed_bg: .Some(tint(0.09))
+            })
+            v.button_box("action", label, .Fill, .Fill, st, msg.clone())
+        }
+        let over = v.style(ui.Style { pad: ui.Insets.all(6.0), opacity: if enabled { 1.0 } else { 0.35 } })
+        v.col("symbol", ui.Box { h: .Fill, style: over }) { mut v =>
+            v.decorative()
+            v.system_symbol("icon", symbol, 16.0, 13.0, ui.FACE_MEDIUM, .Color { color: ink(ICON) })
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(ink(WHITE)), corners: .Sharp })
+    v.stack("window", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.col("page", ui.Box { h: .Fill }) { mut v =>
+            toolbar(s, mut v)
+            if s.error is .Some(e) { error_banner(e, mut v) }
+            if s.snap.apps.is_empty() { empty(s, mut v) } else { app_list(s, mut v) }
+        }
+        if s.pending is .Some(p) { add_dialog(s, p, mut v) }
+        if s.confirm is .Some(c) { uninstall_dialog(c, mut v) }
+    }
+}
+
+priv fn toolbar(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: 88.0, top: 0.0, right: 12.0, bottom: 0.0 } })
+    v.row("toolbar", ui.Box { h: .Fixed(TOOLBAR), gap: 4.0, align: .Center, style: st }) { mut v =>
+        words(mut v, "title", "Refill Blood", false, true, TEXT)
+        v.space()
+        if s.snap.accounts.len() == 1 {
+            let used = s.snap.accounts[0].used
+            let full = used >= refill.APP_ID_LIMIT
+            let badge = v.style(ui.Style {
+                bg: .Some(ink(if full { DANGER_BG } else { LAYER })), radius: 4.0, pad: ui.Insets.xy(6.0, 3.0)
+            })
+            v.row("app-ids", ui.Box { w: .Hug, style: badge }) { mut v =>
+                words(mut v, "count", "$used/${refill.APP_ID_LIMIT} App IDs", true, true, if full { DANGER } else { 0x5c5c5c })
+            }
+        }
+        if !s.snap.accounts.is_empty() {
+            icon_action(mut v, "add", "Add IPA", "plus", can_add(s), .Show { popup: .PickNew })
+        }
+        icon_action(mut v, "settings", "Settings", "gearshape", true, .Show { popup: .Settings })
+    }
+}
+
+priv fn can_add(s: State) -> bool { !s.adding && s.pending is .None }
+
+priv fn error_banner(message: str, mut v: ui.View<Msg>) {
+    let outer = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 4.0, right: 16.0, bottom: 12.0 } })
+    v.col("error", ui.Box { style: outer }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(ink(DANGER_BG)), radius: 8.0, pad: ui.Insets.all(10.0) })
+        v.row("banner", ui.Box { gap: 8.0, align: .Center, style: st }) { mut v =>
+            let text = v.style(ui.Style { font: font(11.0, false), color: .Some(ink(DANGER)) })
+            v.text_box("message", message, .Fill, .Hug, text)
+            icon_action(mut v, "dismiss", "Dismiss", "xmark", true, .DismissError)
+        }
+    }
+}
+
+priv fn empty(s: State, mut v: ui.View<Msg>) {
+    v.col("empty", ui.Box { h: .Fill, gap: 12.0, align: .Center, justify: .Center }) { mut v =>
+        if !s.loaded {
+            // Nothing to say yet.
+        } else if s.snap.accounts.is_empty() {
+            words(mut v, "message", "Sign in to Xcode to start", false, true, WEAK)
+            action(mut v, "open-xcode", "Open Xcode", .Contrast, true, .Run { job: .OpenXcode })
+        } else {
+            words(mut v, "message", "No apps", false, true, WEAK)
+            action(mut v, "add-ipa", "Add IPA", .Contrast, can_add(s), .Show { popup: .PickNew })
+        }
+        v.spacer("lift", .Fixed(1.0), .Fixed(48.0))
+    }
+}
+
+priv fn app_list(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 4.0, right: 16.0, bottom: 16.0 } })
+    v.scroll("apps", ui.Box { h: .Fill, gap: 20.0, style: st }) { mut v =>
+        for app in s.snap.apps { app_card(s, app, mut v) }
+    }
+}
+
+/// As in macOS settings: a plain label above a lightly bordered card of rows, with faint dividers
+/// that start at the row text.
+priv fn app_card(s: State, app: refill.App, mut v: ui.View<Msg>) {
+    let on = targets_of(s.snap, app.id)
+    let subtitle = app.bundle_id.clone()
+    if s.snap.accounts.len() > 1 { subtitle.push(" · ${s.snap.account_name(app.team)}") }
+    if on.len() > 1 { subtitle.push(" · ${on.len()} devices") }
+
+    v.col("app-${app.id}", ui.Box { gap: 8.0 }) { mut v =>
+        let head = v.style(ui.Style { pad: ui.Insets { left: 2.0, top: 0.0, right: 8.0, bottom: 0.0 } })
+        v.row("label", ui.Box { gap: 8.0, align: .Center, style: head }) { mut v =>
+            app_icon(s, app, mut v)
+            words(mut v, "name", app.name, false, true, TEXT)
+            cut_words(mut v, "subtitle", subtitle, true, false, WEAK)
+            icon_action(mut v, "menu", "${app.name} actions", "ellipsis", true, .Show { popup: .App { app_id: app.id } })
+        }
+        let card = v.style(ui.Style {
+            bg: .Some(ink(WHITE)), radius: 12.0, border_w: 1.0, border: .Some(ui.Color.from_rgb(LINE, 0.7))
+        })
+        v.col("card", ui.Box { style: card }) { mut v =>
+            for i in 0..on.len() {
+                if i > 0 { divider(mut v, "line-$i") }
+                device_row(s, on[i], mut v)
+            }
+            if on.is_empty() {
+                let row = v.style(ui.Style { pad: ui.Insets { left: ROW_TEXT_INSET, top: 0.0, right: 10.0, bottom: 0.0 } })
+                v.row("none", ui.Box { h: .Fixed(56.0), gap: 12.0, align: .Center, style: row }) { mut v =>
+                    words(mut v, "text", "Not on any device", false, false, WEAK)
+                    v.space()
+                    action(mut v, "add", "Add device", .Ghost, true, .AddDevice { app_id: app.id, name: app.name.clone() })
+                }
+            }
+        }
+    }
+}
+
+priv fn divider(mut v: ui.View<Msg>, key: str) {
+    let inset = v.style(ui.Style { pad: ui.Insets { left: ROW_TEXT_INSET, top: 0.0, right: 14.0, bottom: 0.0 } })
+    v.row(key, ui.Box { h: .Fixed(1.0), style: inset }) { mut v =>
+        v.decorative()
+        let line = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(LINE, 0.5)), corners: .Sharp })
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: line })
+    }
+}
+
+/// The app's icon, or its initial on a gray square, with iOS-like rounded corners.
+priv fn app_icon(s: State, app: refill.App, mut v: ui.View<Msg>) {
+    for u in s.images {
+        if u.app_id != app.id { continue }
+        v.image("icon", ui.Size { w: 24.0, h: 24.0 }, u.image)
+        return
+    }
+    let st = v.style(ui.Style { bg: .Some(ink(0xeeeeee)), radius: 5.4 })
+    v.col("icon", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.decorative()
+        words(mut v, "initial", initial(app.name), true, true, TEXT)
+    }
+}
+
+priv fn initial(name: str) -> str {
+    for i in 1..=name.len() { if name.is_char_boundary(i) { return std.text.upper(name[..i]) } }
+    "?"
+}
+
+/// A line outline of the device (phone or tablet) in a 22 pt column, like a row icon.
+priv fn device_glyph(kind: str, mut v: ui.View<Msg>) {
+    v.col("glyph", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        let st = v.style(ui.Style { radius: 3.0, border_w: 1.5, border: .Some(ink(ICON)) })
+        v.rect("outline", ui.Box { w: .Fixed(if kind == "iPad" { 15.0 } else { 11.0 }), h: .Fixed(19.0), style: st })
+    }
+}
+
+priv fn device_row(s: State, t: refill.Target, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: 0.0, right: 8.0, bottom: 0.0 } })
+    v.row("t-${t.udid}", ui.Box { h: .Fixed(56.0), gap: 12.0, align: .Center, style: st }) { mut v =>
+        device_glyph(t.device_kind, mut v)
+        let line = detail(t, s.now)
+        v.col("info", ui.Box { gap: 1.0 }) { mut v =>
+            cut_words(mut v, "name", t.device_name, false, true, TEXT)
+            cut_words(mut v, "detail", line.text, true, false, tone_color(line.tone))
+        }
+        if !t.uninstall && !t.missing && expiry(t, s.now) is .Some(e) {
+            words(mut v, "expiry", e.text, false, true, tone_color(e.tone))
+        }
+        icon_action(mut v, "menu", "${t.device_name} actions", "ellipsis", true,
+            .Show { popup: .Target { app_id: t.app.id, udid: t.udid.clone() } })
+    }
+}
+
+/// A centered dialog over a dimmed window. A click outside or Escape sends `close`.
+@inline
+priv fn modal(mut v: ui.View<Msg>, key: str, title: str, width: f32, close: Msg, body: (mut ui.View<Msg>) -> ()) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(tint(0.4)), corners: .Sharp })
+    v.stack(key, ui.Box { h: .Fill, style: scrim }) { mut v =>
+        let clear = v.style(ui.Style { bg: .Some(tint(0.0)), pad: ui.Insets.zero() })
+        v.rect("backdrop", ui.Box { h: .Fill, style: clear })
+        v.on_click(close.clone())
+        v.decorative()
+        v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let panel = v.style(ui.Style {
+                overlay: true, blocks_input: true, bg: .Some(ink(WHITE)), radius: 12.0, pad: ui.Insets.all(16.0)
+                shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.2
+            })
+            v.col("panel", ui.Box { w: .Fixed(width), gap: 12.0, style: panel }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, close.clone())
+                let heading = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(ink(TEXT)) })
+                v.text_box("title", title, .Fill, .Hug, heading)
+                body(mut v)
+            }
+        }
+    }
+}
+
+/// Confirms an uninstall; the agent then removes the app from the device(s) and forgets it.
+priv fn uninstall_dialog(c: Uninstall, mut v: ui.View<Msg>) {
+    modal(mut v, "uninstall", c.title, 360.0, .CancelUninstall) { mut v =>
+        words(mut v, "warning", "Its data on the device is deleted too.", false, false, 0x5c5c5c)
+        v.row("footer", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            action(mut v, "cancel", "Cancel", .Ghost, true, .CancelUninstall)
+            action(mut v, "confirm", "Uninstall", .Danger, true, .ConfirmUninstall)
+        }
+    }
+}
+
+/// The add dialog: pick devices (and, for a new IPA with several accounts, the account).
+priv fn add_dialog(s: State, p: Pending, mut v: ui.View<Msg>) {
+    let title = match p.to {
+        .New { ipa, .. } => "Add ${refill.before_suffix(refill.file_name(ipa), ".ipa") ?? refill.file_name(ipa)}"
+        .Existing { name, .. } => "Add $name to a device"
+    }
+    let ready = !p.chosen.is_empty() && !(p.to is .New { team: .None, .. })
+    let label = if p.chosen.len() > 1 { "Add to ${p.chosen.len()} devices" } else { "Add" }
+    modal(mut v, "add", title, 400.0, .CancelAdd) { mut v =>
+        v.col("choices", ui.Box { gap: 2.0 }) { mut v =>
+            account_choices(s, p, mut v)
+            device_choices(s, p, mut v)
+        }
+        v.row("footer", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            action(mut v, "cancel", "Cancel", .Ghost, true, .CancelAdd)
+            action(mut v, "confirm", label, .Contrast, ready, .ConfirmAdd)
+        }
+    }
+}
+
+/// The accounts to sign a new IPA with, when there's more than one.
+priv fn account_choices(s: State, p: Pending, mut v: ui.View<Msg>) {
+    let .New { team, .. } = p.to else { return }
+    if s.snap.accounts.len() < 2 { return }
+    section(mut v, "accounts", "Account")
+    for a in s.snap.accounts {
+        choice(mut v, "account-${a.account.team}", "", a.account.name,
+            "${a.used}/${refill.APP_ID_LIMIT} App IDs this week",
+            team == .Some(a.account.team.clone()), .ChooseAccount { team: a.account.team.clone() })
+    }
+    section(mut v, "devices", "Devices")
+}
+
+priv fn device_choices(s: State, p: Pending, mut v: ui.View<Msg>) {
+    let .Some(devices) = p.devices else {
+        words(mut v, "finding", "Finding devices…", false, false, WEAK)
+        return
+    }
+    if devices.is_empty() {
+        v.row("no-devices", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            words(mut v, "text", "No paired devices", false, false, WEAK)
+            v.space()
+            action(mut v, "open-xcode", "Open Xcode", .Ghost, true, .Run { job: .OpenXcode })
+        }
+        return
+    }
+    let offered: u64 = 0
+    for d in devices {
+        // Devices the app is already kept on aren't offered again.
+        if is_kept(s, p.to, d.udid) { continue }
+        offered += 1
+        // No slot count: the free-app limit is the device's to enforce (see `friendly`).
+        choice(mut v, "device-${d.udid}", d.kind, d.name, d.kind, p.chosen.contains(d.udid),
+            .ToggleDevice { udid: d.udid.clone() })
+    }
+    if offered == 0 { words(mut v, "all-kept", "Already on every paired device", false, false, WEAK) }
+}
+
+priv fn is_kept(s: State, to: AddTo, udid: str) -> bool {
+    let .Existing { app_id, .. } = to else { return false }
+    for t in s.snap.targets { if t.app.id == app_id && t.udid == udid { return true } }
+    false
+}
+
+priv fn section(mut v: ui.View<Msg>, key: str, label: str) {
+    let st = v.style(ui.Style {
+        font: font(11.0, true), color: .Some(ink(WEAK))
+        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 2.0 }
+    })
+    v.text(key, label, st)
+}
+
+/// A selectable row: leading glyph (none for an account), title and detail, a check when selected.
+priv fn choice(mut v: ui.View<Msg>, key: str, kind: str, title: str, detail: str, selected: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: 8.0, pad: ui.Insets.xy(8.0, 0.0)
+        bg: .Some(if selected { ink(LAYER) } else { tint(0.0) }), hover_bg: .Some(ink(LAYER)), pressed_bg: .Some(ink(LAYER))
+    })
+    v.row(key, ui.Box { h: .Fixed(52.0), gap: 12.0, align: .Center, style: st }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, title)
+        if kind == "" {
+            v.system_symbol("glyph", "person.fill", 22.0, 15.0, ui.FACE_REGULAR, .Color { color: ink(ICON) })
+        } else {
+            device_glyph(kind, mut v)
+        }
+        v.col("info", ui.Box { gap: 1.0 }) { mut v =>
+            cut_words(mut v, "title", title, false, true, TEXT)
+            cut_words(mut v, "detail", detail, true, false, WEAK)
+        }
+        let ring = v.style(if selected {
+            ui.Style { corners: .Circle, bg: .Some(ink(CONTRAST)) }
+        } else {
+            ui.Style { corners: .Circle, border_w: 1.5, border: .Some(tint(0.15)) }
+        })
+        v.col("check", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: ring }) { mut v =>
+            if selected {
+                v.system_symbol("mark", "checkmark", 12.0, 10.0, ui.FACE_BOLD, .Color { color: ink(WHITE) })
+            }
+        }
+    }
+}

@@ -1,0 +1,313 @@
+/// The window's state and what each click does to it. Slow work leaves here as a [[Job]].
+namespace app
+
+/// What the window shows of the database.
+pub struct Snapshot {
+    /// Accounts signed in to Xcode, with their App IDs used this week.
+    pub accounts: Vec<AccountUse> = []
+    pub apps: Vec<refill.App> = []
+    pub targets: Vec<refill.Target> = []
+    /// App icons; apps without one show a letter.
+    pub icons: Vec<Icon> = []
+}
+
+pub struct AccountUse {
+    pub account: refill.Account
+    pub used: i64
+}
+
+pub struct Icon {
+    pub app_id: i64
+    /// When the file was written: a replaced IPA brings a new icon.
+    pub modified: i64
+    pub rgba: Vec<u8>
+}
+
+/// An icon uploaded to the open window.
+@derive(Copy)
+pub struct Uploaded {
+    pub app_id: i64
+    pub modified: i64
+    pub image: ui.ImageId
+}
+
+/// The account's Apple ID, or its team ID if it's no longer signed in.
+pub fn Snapshot.account_name(s: Snapshot, team: str) -> str {
+    for a in s.accounts { if a.account.team == team { return a.account.name.clone() } }
+    team.clone()
+}
+
+/// The team with the most App IDs left this week.
+priv fn roomiest(s: Snapshot) -> Option<str> {
+    let best: Option<str> = .None
+    let least: i64 = std.i64.MAX
+    for a in s.accounts {
+        if a.used < least {
+            least = a.used
+            best = .Some(a.account.team.clone())
+        }
+    }
+    best
+}
+
+/// What the add dialog is adding devices to.
+pub enum AddTo {
+    /// A new IPA, signed with `team`.
+    New { ipa: str, team: Option<str> }
+    /// More devices for an app Refill already keeps.
+    Existing { app_id: i64, name: str }
+}
+
+/// The add dialog: a target app and the devices chosen for it.
+pub struct Pending {
+    pub to: AddTo
+    /// Paired devices; none while listing.
+    pub devices: Option<Vec<refill.Device>> = .None
+    pub chosen: Vec<str> = []
+}
+
+/// An uninstall to confirm: one device, or all of the app's devices when `udid` is none.
+pub struct Uninstall {
+    pub app_id: i64
+    pub udid: Option<str>
+    pub title: str
+}
+
+/// A native menu or file picker to show once the current turn ends: they wait for the user, which
+/// must not happen while the runner is handling an event.
+pub enum Popup {
+    Settings
+    App { app_id: i64 }
+    Target { app_id: i64, udid: str }
+    PickNew
+    PickReplacement { app: refill.App }
+}
+
+/// Work for the background worker.
+pub enum Job {
+    ListDevices
+    /// Replaces the app this IPA belongs to, or answers [[Event.NewIpa]].
+    AddIpa { ipa: str }
+    Replace { app: refill.App, ipa: str }
+    Register { ipa: str, team: str, udids: Vec<str> }
+    AddDevices { app_id: i64, devices: Vec<refill.Device> }
+    Reinstall { app_id: i64, udid: str }
+    StopRefreshing { app_id: i64, udid: str }
+    Uninstall { app_id: i64, udid: Option<str> }
+    RemoveApp { app_id: i64 }
+    OpenAtLogin { on: bool }
+    OpenXcode
+}
+
+/// News from the background tasks.
+pub enum Event {
+    Loaded { snap: Snapshot }
+    Devices { list: Vec<refill.Device> }
+    /// The IPA is for an app Refill doesn't keep yet: ask which devices.
+    NewIpa { ipa: str }
+    /// An add or replace finished.
+    Added
+    OpensAtLogin { on: bool }
+    Failed { message: str }
+}
+
+pub struct State {
+    /// Whether the window is open. The app runs without one.
+    pub window: bool
+    pub open_at_login: bool
+    pub loaded: bool = false
+    pub now: i64 = 0
+    pub snap: Snapshot = Snapshot {}
+    pub images: Vec<Uploaded> = []
+    pub pending: Option<Pending> = .None
+    pub adding: bool = false
+    pub confirm: Option<Uninstall> = .None
+    pub error: Option<str> = .None
+    pub popup: Option<Popup> = .None
+    pub jobs: Vec<Job> = []
+}
+
+pub enum Msg {
+    CloseWindow
+    Show { popup: Popup }
+    AddDevice { app_id: i64, name: str }
+    ChooseAccount { team: str }
+    ToggleDevice { udid: str }
+    ConfirmAdd
+    CancelAdd
+    AskUninstall { app_id: i64, udid: Option<str>, title: str }
+    ConfirmUninstall
+    CancelUninstall
+    DismissError
+    Run { job: Job }
+}
+
+/// Opens the add dialog and asks for the paired devices.
+priv fn start_adding(mut s: State, move to: AddTo) {
+    s.error = .None
+    s.pending = .Some(Pending { to: move to })
+    s.jobs.push(.ListDevices)
+}
+
+pub fn update(mut s: State, msg: Msg) {
+    match msg {
+        .CloseWindow => s.window = false
+        .Show { popup } => s.popup = .Some(popup.clone())
+        .AddDevice { app_id, name } => start_adding(mut s, .Existing { app_id, name: name.clone() })
+        .ChooseAccount { team } => if std.mem.replace(mut s.pending, .None) is .Some(p) {
+            let to: AddTo = match p.to {
+                .New { ipa, .. } => .New { ipa: ipa.clone(), team: .Some(team.clone()) }
+                .Existing { app_id, name } => .Existing { app_id, name: name.clone() }
+            }
+            s.pending = .Some(Pending { to, devices: p.devices.clone(), chosen: p.chosen.clone() })
+        }
+        .ToggleDevice { udid } => if std.mem.replace(mut s.pending, .None) is .Some(p) {
+            let chosen: Vec<str> = []
+            for u in p.chosen { if u != udid { chosen.push(u.clone()) } }
+            if chosen.len() == p.chosen.len() { chosen.push(udid.clone()) }
+            s.pending = .Some(Pending { to: p.to.clone(), devices: p.devices.clone(), chosen })
+        }
+        .ConfirmAdd => confirm_add(mut s)
+        .CancelAdd => s.pending = .None
+        .AskUninstall { app_id, udid, title } => {
+            s.confirm = .Some(Uninstall { app_id, udid: udid.clone(), title: title.clone() })
+        }
+        .ConfirmUninstall => if std.mem.replace(mut s.confirm, .None) is .Some(c) {
+            s.jobs.push(.Uninstall { app_id: c.app_id, udid: c.udid.clone() })
+        }
+        .CancelUninstall => s.confirm = .None
+        .DismissError => s.error = .None
+        .Run { job } => {
+            if job is .AddIpa { .. } | .Replace { .. } {
+                s.error = .None
+                s.adding = true
+            }
+            s.jobs.push(job.clone())
+        }
+    }
+}
+
+/// Saves the add dialog. The agent picks the new targets up on its next tick.
+priv fn confirm_add(mut s: State) {
+    let taken = std.mem.replace(mut s.pending, .None)
+    let .Some(p) = taken else { return }
+    match p.to {
+        .New { ipa, team } => {
+            let .Some(t) = team else { return }
+            s.jobs.push(.Register { ipa: ipa.clone(), team: t.clone(), udids: p.chosen.clone() })
+        }
+        .Existing { app_id, .. } => {
+            let devices: Vec<refill.Device> = []
+            for d in p.devices ?? [] { if p.chosen.contains(d.udid) { devices.push(d.clone()) } }
+            s.jobs.push(.AddDevices { app_id, devices })
+        }
+    }
+    s.adding = true
+}
+
+/// Takes in news from the background.
+pub fn receive(mut s: State, move event: Event) {
+    match move event {
+        .Loaded { snap } => {
+            s.snap = snap
+            s.loaded = true
+        }
+        .Devices { list } => if std.mem.replace(mut s.pending, .None) is .Some(p) {
+            s.pending = .Some(Pending { to: p.to.clone(), devices: .Some(list.clone()), chosen: p.chosen.clone() })
+        }
+        .NewIpa { ipa } => {
+            s.adding = false
+            let team = roomiest(s.snap)
+            start_adding(mut s, .New { ipa: ipa.clone(), team })
+        }
+        .Added => s.adding = false
+        .OpensAtLogin { on } => s.open_at_login = on
+        .Failed { message } => s.error = .Some(message.clone())
+    }
+}
+
+/// The native menu for a popup; empty for the file pickers.
+pub fn menu_items(s: State, popup: Popup) -> Vec<MenuItem> {
+    match popup {
+        .Settings => settings_menu(s)
+        .App { app_id } => app_menu(s, app_id)
+        .Target { app_id, udid } => target_menu(s, app_id, udid)
+        _ => []
+    }
+}
+
+priv fn settings_menu(s: State) -> Vec<MenuItem> {
+    let items: Vec<MenuItem> = [.Header { label: "Accounts" }]
+    for a in s.snap.accounts {
+        items.push(.Info { label: a.account.name.clone(), badge: "${a.used}/${refill.APP_ID_LIMIT}" })
+    }
+    // Accounts are added in Xcode → Settings → Accounts; Refill picks them up within a minute.
+    items.push(.Action { label: "Add account…", msg: .Run { job: .OpenXcode } })
+    items.push(.Separator)
+    items.push(.Action {
+        label: "Open at login"
+        msg: .Run { job: .OpenAtLogin { on: !s.open_at_login } }
+        checked: s.open_at_login
+    })
+    items
+}
+
+priv fn app_menu(s: State, app_id: i64) -> Vec<MenuItem> {
+    let items: Vec<MenuItem> = []
+    for app in s.snap.apps {
+        if app.id != app_id { continue }
+        let on = targets_of(s.snap, app_id)
+        let title = if on.len() == 1 {
+            "Uninstall ${app.name} from ${on[0].device_name}?"
+        } else {
+            "Uninstall ${app.name} from ${on.len()} devices?"
+        }
+        items.push(.Action { label: "Add device…", msg: .AddDevice { app_id, name: app.name.clone() } })
+        items.push(.Action { label: "Replace IPA…", msg: .Show { popup: .PickReplacement { app: app.clone() } } })
+        items.push(.Action { label: "Remove from Refill", msg: .Run { job: .RemoveApp { app_id } } })
+        items.push(.Separator)
+        items.push(.Action {
+            label: "Uninstall from all devices"
+            msg: .AskUninstall { app_id, udid: .None, title }
+            enabled: !on.is_empty()
+            danger: true
+        })
+    }
+    items
+}
+
+/// Actions are disabled while the agent is mid-flight, or while the same action is already queued to
+/// run on the next tick. Once an attempt fails into backoff they unlock, so the user can retry
+/// without waiting out the retry timer.
+priv fn target_menu(s: State, app_id: i64, udid: str) -> Vec<MenuItem> {
+    let items: Vec<MenuItem> = []
+    for t in s.snap.targets {
+        if t.app.id != app_id || t.udid != udid { continue }
+        let idle = t.phase is .None
+        let untried = t.last_error is .None
+        items.push(.Action {
+            label: "Reinstall now"
+            msg: .Run { job: .Reinstall { app_id, udid: udid.clone() } }
+            enabled: idle && !(t.force && untried) && !t.uninstall
+        })
+        items.push(.Action {
+            label: "Stop refreshing"
+            msg: .Run { job: .StopRefreshing { app_id, udid: udid.clone() } }
+            enabled: idle
+        })
+        items.push(.Separator)
+        items.push(.Action {
+            label: "Uninstall from device"
+            msg: .AskUninstall { app_id, udid: .Some(udid.clone()), title: "Uninstall ${t.app.name} from ${t.device_name}?" }
+            enabled: idle && !(t.uninstall && untried)
+            danger: true
+        })
+    }
+    items
+}
+
+pub fn targets_of(s: Snapshot, app_id: i64) -> Vec<refill.Target> {
+    let found: Vec<refill.Target> = []
+    for t in s.targets { if t.app.id == app_id { found.push(t.clone()) } }
+    found
+}

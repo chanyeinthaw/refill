@@ -1,0 +1,36 @@
+/// "Open at login": a LaunchAgent that starts Refill hidden when the user logs in, so refreshes
+/// keep running with no window. A LaunchAgent, not a daemon: xcodebuild needs the user's Xcode
+/// account and keychain.
+namespace refill
+
+pub const APP_IDENTIFIER: str = "dev.refill.blood"
+
+priv fn login_plist() -> str needs { Paths } { "${Paths.home()}/Library/LaunchAgents/$APP_IDENTIFIER.plist" }
+
+pub fn opens_at_login() -> bool needs { std.sys.Fs, Paths } { exists(login_plist()) }
+
+/// Registers `exe --hidden` to run at login, or unregisters it. Takes effect at the next login; it
+/// doesn't start a second copy now.
+pub fn set_open_at_login(on: bool, exe: str) needs { std.sys.Fs, Paths } fails { Failure } {
+    let path = login_plist()
+    if !on {
+        if exists(path) { remove_file(path)? }
+        return
+    }
+    let log = xml_text("${Paths.data()}/refill.log")
+    make_dir(parent(path))?
+    write_file(path, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">
+<dict>
+	<key>Label</key><string>$APP_IDENTIFIER</string>
+	<key>ProgramArguments</key><array><string>${xml_text(exe)}</string><string>--hidden</string></array>
+	<key>RunAtLoad</key><true/>
+	<key>StandardOutPath</key><string>$log</string>
+	<key>StandardErrorPath</key><string>$log</string>
+</dict>
+</plist>
+")?
+}
+
+priv fn xml_text(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }

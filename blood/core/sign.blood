@@ -1,0 +1,106 @@
+/// Re-signing an IPA for one device: provision every bundle, then `codesign` inside-out.
+namespace refill
+
+/// The account and settings shared by every run.
+pub struct Signer {
+    pub template: str
+    pub account: Account
+    /// Cached profiles expiring sooner than this many seconds are set aside so Xcode fetches
+    /// fresh ones.
+    pub min_validity: i64
+}
+
+/// An IPA re-signed for one device, ready to install.
+pub struct Signed {
+    /// The scratch directory holding `app`. The owner removes it with [[drop_dir]].
+    pub dir: str
+    pub app: str
+    /// Bundle IDs signed, app first. Differ from the IPA's when renamed.
+    pub bundle_ids: Vec<str>
+    /// Earliest profile expiry across app and extensions: when the install stops launching.
+    pub expires: i64
+}
+
+/// The ID used when another team owns `original`. Deterministic so reruns reuse the same App ID.
+pub fn renamed(original: str, team: str) -> str { "$original.${std.text.ascii_lower_str(team)}" }
+
+/// Provisions every bundle in the IPA for `udid` and re-signs it as `app_id` (the IPA's own ID or
+/// a previous [[renamed]] one). If `app_id` belongs to another team, switches to [[renamed]] once.
+/// Refuses bundle IDs that would exceed the weekly App ID limit.
+pub fn Signer.sign(s: Signer, db: Db, ipa: str, udid: str, app_id: str) -> Signed
+    needs { Sql, std.sys.Fs, std.sys.Process, std.sys.Clock, Paths } fails { Failure } {
+    let dir = scratch()?
+    errdefer drop_dir(dir)
+    let app = unpack(ipa, dir)?
+    let original = bundles(app)?[0].bundle_id.clone()
+    if app_id != original { rename_bundles(app, original, app_id)? }
+
+    let app_profile = s.provision_one(db, app_id, udid) catch {
+        Unavailable {} => {
+            if app_id != original { fail Failure { message: "$app_id is owned by another team" } }
+            let to = renamed(original, s.account.team)
+            rename_bundles(app, original, to)?
+            s.provision_owned(db, to, udid)?
+        }
+        _ => ?
+    }
+
+    let all = bundles(app)?
+    let expires = app_profile.expires
+    // Extensions first: the app's signature seals theirs.
+    for i in 1..all.len() {
+        let p = s.provision_owned(db, all[i].bundle_id, udid)?
+        expires = std.num.min(expires, p.expires)
+        sign_bundle(all[i], p, s.account.identity)?
+    }
+    sign_bundle(all[0], app_profile, s.account.identity)?
+    let _ = run("/usr/bin/codesign", ["--verify", "--strict", "--deep", app.clone()])?
+
+    let ids: Vec<str> = []
+    for b in all { ids.push(b.bundle_id.clone()) }
+    Signed { dir, app, bundle_ids: ids, expires }
+}
+
+priv fn Signer.provision_one(s: Signer, db: Db, id: str, udid: str) -> Profile
+    needs { Sql, std.sys.Fs, std.sys.Process, std.sys.Clock, Paths } fails { Failure, Unavailable } {
+    db.check_app_id(s.account.team, id)?
+    provision(s.template, s.account.team, id, udid, s.min_validity)?
+}
+
+/// [[Signer.provision_one]] for an ID there is no fallback for.
+priv fn Signer.provision_owned(s: Signer, db: Db, id: str, udid: str) -> Profile
+    needs { Sql, std.sys.Fs, std.sys.Process, std.sys.Clock, Paths } fails { Failure } {
+    s.provision_one(db, id, udid) catch {
+        Unavailable {} => fail Failure { message: "$id is owned by another team" }
+        _ => ?
+    }
+}
+
+/// Signs a bundle inside-out: nested frameworks and dylibs (no entitlements), then the bundle
+/// itself with `profile` embedded and its entitlements.
+priv fn sign_bundle(b: Bundle, profile: Profile, identity: str)
+    needs { std.sys.Fs, std.sys.Process, Paths } fails { Failure } {
+    let frameworks = "${b.path}/Frameworks"
+    if exists(frameworks) {
+        for e in list_dir(frameworks)? {
+            if e.name.ends_with(".framework") || e.name.ends_with(".dylib") {
+                codesign("$frameworks/${e.name}", identity, .None)?
+            }
+        }
+    }
+    copy_file(profile.path, "${b.path}/embedded.mobileprovision")?
+    let dir = scratch()?
+    defer drop_dir(dir)
+    write_entitlements(profile, "$dir/entitlements.plist")?
+    codesign(b.path, identity, .Some("$dir/entitlements.plist"))?
+}
+
+priv fn codesign(path: str, identity: str, entitlements: Option<str>) needs { std.sys.Process } fails { Failure } {
+    let args: Vec<str> = ["-f", "-s", identity.clone(), "--timestamp=none", "--generate-entitlement-der"]
+    if entitlements is .Some(e) {
+        args.push("--entitlements")
+        args.push(e.clone())
+    }
+    args.push(path.clone())
+    let _ = run("/usr/bin/codesign", args)?
+}

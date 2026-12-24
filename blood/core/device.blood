@@ -1,0 +1,87 @@
+/// Physical devices, through `devicectl`.
+namespace refill
+
+/// A physical device paired with this Mac.
+@derive(Eq)
+pub struct Device {
+    pub udid: str
+    pub name: str
+    /// "iPhone", "iPad", …, as devicectl reports it.
+    pub kind: str
+    /// devicectl's tunnel state: "connected" or "disconnected". Paired Wi-Fi devices that are
+    /// reachable still report "disconnected" until something talks to them, so this is
+    /// informational, not a reachability check.
+    pub tunnel_state: str
+}
+
+/// Runs `devicectl` with JSON output and returns its `result`.
+priv fn devicectl_json(args: [str]) -> std.json.Value needs { std.sys.Process, std.sys.Fs, Paths } fails { Failure } {
+    let dir = scratch()?
+    defer drop_dir(dir)
+    let out = "$dir/out.json"
+    let all: Vec<str> = ["devicectl"]
+    for a in args { all.push(a.clone()) }
+    all.push("--json-output")
+    all.push(out.clone())
+    let _ = run("/usr/bin/xcrun", all)?
+    let bytes = read_file(out)?
+    let parsed = std.json.Value.parse_bytes(bytes) catch {
+        e => fail Failure { message: "devicectl wrote unexpected JSON at byte ${e.at}" }
+    }
+    parsed.get("result") catch { NotFound => fail Failure { message: "devicectl returned no result" } }
+}
+
+/// The string at `group.key`, or "" when absent.
+priv fn field(v: std.json.Value, group: str, key: str) -> str {
+    let .Some(g) = v.get_view(group) else { return "" }
+    let .Some(s) = g.get_view(key) else { return "" }
+    s.as_str() ?? ""
+}
+
+/// Paired physical devices.
+pub fn devices() -> Vec<Device> needs { std.sys.Process, std.sys.Fs, Paths } fails { Failure } {
+    parse_devices(devicectl_json(["list", "devices", "--quiet"])?)
+}
+
+/// The paired physical devices in a `devicectl list devices` result.
+pub fn parse_devices(result: std.json.Value) -> Vec<Device> {
+    let found: Vec<Device> = []
+    let .Some(all) = result.get_view("devices") else { return found }
+    for i in 0..all.len() {
+        let .Some(d) = all.at_view(i) else { continue }
+        if field(d, "hardwareProperties", "reality") != "physical" { continue }
+        if field(d, "connectionProperties", "pairingState") != "paired" { continue }
+        found.push(Device {
+            udid: field(d, "hardwareProperties", "udid")
+            name: field(d, "deviceProperties", "name")
+            kind: field(d, "hardwareProperties", "deviceType")
+            tunnel_state: field(d, "connectionProperties", "tunnelState")
+        })
+    }
+    found
+}
+
+/// Bundle IDs of the user apps installed on the device. Fails if the device isn't reachable.
+pub fn installed_apps(udid: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs, Paths } fails { Failure } {
+    let result = devicectl_json(["device", "info", "apps", "--quiet", "--device", udid.clone()])?
+    let ids: Vec<str> = []
+    // A missing list must not read as "every app was deleted".
+    let .Some(apps) = result.get_view("apps") else {
+        fail Failure { message: "devicectl listed no apps" }
+    }
+    for i in 0..apps.len() {
+        let .Some(a) = apps.at_view(i) else { continue }
+        if a.get_view("bundleIdentifier") is .Some(id) { ids.push(id.as_str() ?? "") }
+    }
+    ids
+}
+
+/// Removes an app, and its data, from the device.
+pub fn uninstall_app(udid: str, bundle_id: str) needs { std.sys.Process } fails { Failure } {
+    let _ = run("/usr/bin/xcrun", ["devicectl", "device", "uninstall", "app", "--quiet", "--device", udid.clone(), bundle_id.clone()])?
+}
+
+/// Installs (or replaces) a signed `.app` on the device.
+pub fn install_app(udid: str, app: str) needs { std.sys.Process } fails { Failure } {
+    let _ = run("/usr/bin/xcrun", ["devicectl", "device", "install", "app", "--quiet", "--device", udid.clone(), app.clone()])?
+}

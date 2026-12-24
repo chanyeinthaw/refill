@@ -1,0 +1,32 @@
+/// App icons, pulled from registered IPAs for display.
+namespace refill
+
+/// Where an app's icon is stored once extracted.
+pub fn icon_path(app_id: i64) -> str needs { Paths } { "${Paths.data()}/icons/$app_id.png" }
+
+/// The best loose icon among `files`: a home-screen size if there is one, else the first.
+pub fn best_icon(files: [str]) -> Option<str> {
+    let icons: Vec<str> = []
+    for f in files {
+        let name = file_name(f)
+        if name.starts_with("AppIcon") && name.ends_with(".png") { icons.push(f.clone()) }
+    }
+    for size in ["60x60@3x", "76x76@2x", "60x60@2x", "83.5x83.5@2x"] {
+        for i in icons { if i.contains(size) { return .Some(i.clone()) } }
+    }
+    icons.get_cloned(0)
+}
+
+/// Extracts the app's largest loose icon PNG (`AppIcon60x60@2x.png` and friends, which Xcode
+/// writes next to `Assets.car`) into a standard PNG at `dest`. iOS icon PNGs are Apple's "crushed"
+/// variant that most decoders reject; `sips` converts them. Returns false when the IPA has no
+/// loose icon.
+pub fn extract_icon(ipa: str, dest: str) -> bool needs { std.sys.Process, std.sys.Fs, Paths } fails { Failure } {
+    let .Some(best) = best_icon(app_files(run_text("/usr/bin/unzip", ["-Z1", ipa.clone()])?)) else { return false }
+    let dir = scratch()?
+    defer drop_dir(dir)
+    write_file("$dir/icon.png", run("/usr/bin/unzip", ["-p", ipa.clone(), zip_literal(best)])?)?
+    make_dir(parent(dest))?
+    let _ = run("/usr/bin/sips", ["-s", "format", "png", "$dir/icon.png", "--out", dest.clone()])?
+    true
+}

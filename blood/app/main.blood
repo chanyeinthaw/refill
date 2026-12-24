@@ -1,0 +1,258 @@
+/// Refill Blood.app: the main way to use Refill. Shows registered apps, the devices they're kept on
+/// and live refresh status, and runs the refresh agent itself. Closing the window keeps it running;
+/// `--hidden` (used by Open at login) starts it without a window.
+namespace app
+
+/// How often the watcher checks whether the database changed.
+priv const POLL_MS: i64 = 500
+/// Reload at least this often, in seconds, so accounts and device names stay current.
+priv const MAX_STALE: i64 = 60
+/// How often, in seconds, the window's relative times are brought up to date.
+priv const CLOCK: i64 = 10
+/// The longest the UI waits without an event before checking on the above.
+priv const IDLE_MS: u64 = 2000
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, refill.Sql, Mac, ui.WindowHost } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let data = refill.data_dir(home)
+        let temp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let hidden = std.os.args().contains("--hidden")
+        provide { refill.Paths.At(move home, move data, move temp) } {
+            run(hidden)
+        }
+        0
+    }
+}
+
+/// The UI on this thread; the agent, the watcher and the worker each on their own.
+priv fn run(hidden: bool)
+    needs { refill.Sql, refill.Paths, Mac, ui.WindowHost, std.tasks.Tasks,
+        std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let jobs = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(move jobs)
+    let events = std.sync.Channel.unbounded<Event>()
+    defer std.sync.Channel.release(move events)
+    refill.make_dir(refill.Paths.data()) catch { e => refill.log(e.message) }
+    Mac.start()
+    scope {
+        let agent = fork { refill.agent() }
+        let watcher = fork { watch(events) }
+        let worker = fork { work(jobs, events) }
+        window_loop(hidden, jobs, events)
+        // Quitting ends the process rather than waiting for a refresh in progress, which the next
+        // launch starts again.
+        std.sys.Process.exit(0)
+        std.tasks.Task.join_ok(move agent)
+        std.tasks.Task.join_ok(move watcher)
+        std.tasks.Task.join_ok(move worker)
+    }
+}
+
+priv fn window_loop(hidden: bool, jobs: std.sync.Channel<Job>, events: std.sync.Channel<Event>)
+    needs { refill.Paths, Mac, ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+    let s = State { window: !hidden, open_at_login: refill.opens_at_login(), now: refill.now() }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    // Closing the window must not quit: only the menu bar item does.
+    r.set_quit_policy(.Explicit)
+    r.set_idle_wait_ms(IDLE_MS)
+    while r.next(mut s, { s, mut sh => declare(s, mut sh) }, { _, s, mut v => { Mac.dress(TOOLBAR, CONTROLS); draw(s, mut v) } },
+        { mut s, move msg, mut _cmds => update(mut s, msg) }) {
+        Mac.drain()
+        let changed = false
+        while events.try_recv() is .Ok(e) {
+            receive(mut s, move e)
+            changed = true
+        }
+        if take_tray_action() is .Some(a) {
+            match a {
+                .Quit => return
+                .Open => { s.window = true; Mac.activate() }
+            }
+            changed = true
+        }
+        // A menu choice can open another popup ("Replace IPA…").
+        while std.mem.replace(mut s.popup, .None) is .Some(popup) {
+            show(mut s, popup)
+            changed = true
+        }
+        for job in s.jobs { let _ = jobs.send(job.clone()) }
+        s.jobs = []
+        if r.is_open(ui.app.MAIN) { upload_icons(mut r, mut s) } else { s.images = [] }
+        if refill.now() - s.now >= CLOCK {
+            s.now = refill.now()
+            changed = true
+        }
+        if changed { r.invalidate_all() }
+    }
+}
+
+priv fn declare(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    if !s.window { return }
+    sh.window_with(ui.app.MAIN, "Refill Blood", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(520.0, 600.0), toolbar: .Unified {} }
+        theme: .Light
+    })
+    sh.on_close(.CloseWindow)
+}
+
+/// Shows a native menu or file picker and applies what the user chose.
+priv fn show(mut s: State, popup: Popup) needs { Mac } {
+    match popup {
+        .PickNew => if pick_ipa("Add IPA") is .Some(ipa) { update(mut s, .Run { job: .AddIpa { ipa } }) }
+        .PickReplacement { app } => if pick_ipa("Replace ${app.name}") is .Some(ipa) {
+            update(mut s, .Run { job: .Replace { app: app.clone(), ipa } })
+        }
+        _ => {
+            let items = menu_items(s, popup)
+            if choose(items) is .Some(msg) { update(mut s, msg) }
+        }
+    }
+}
+
+/// Uploads icons that are new or changed since the window opened.
+priv fn upload_icons(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { ui.WindowHost } {
+    let current: Vec<Uploaded> = []
+    for icon in s.snap.icons {
+        let image = ui.ImageId.none()
+        let fresh = false
+        for u in s.images {
+            if u.app_id == icon.app_id {
+                image = u.image
+                fresh = u.modified == icon.modified
+            }
+        }
+        if !fresh {
+            let side = ICON_SIDE.to_u64()
+            let _ = r.with_window(ui.app.MAIN) { mut w => image = w.replace_image(image, icon.rgba, side, side) }
+        }
+        if !image.is_none() { current.push(Uploaded { app_id: icon.app_id, modified: icon.modified, image }) }
+    }
+    s.images = current
+}
+
+/// Sends a new snapshot to the window whenever the database changes, and rereads the keychain's
+/// accounts every [[MAX_STALE]].
+priv fn watch(events: std.sync.Channel<Event>)
+    needs { refill.Sql, refill.Paths, Mac, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    while true {
+        if (try watch_database(events)).err() is .Some(e) { tell(events, .Failed { message: e.message }) }
+        std.sys.Clock.sleep(std.time.seconds(30))
+    }
+}
+
+priv fn tell(events: std.sync.Channel<Event>, move e: Event) needs { Mac } {
+    let _ = events.send(move e)
+    Mac.wake()
+}
+
+priv fn watch_database(events: std.sync.Channel<Event>)
+    needs { refill.Sql, refill.Paths, Mac, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { refill.Failure } {
+    let db = refill.Db.open(refill.db_path())?
+    defer refill.Db.close(move db)
+    let accounts = refill.accounts()?
+    let icons: Vec<Icon> = []
+    let tried: Vec<i64> = []
+    let seen: i64 = -1
+    let loaded = refill.now()
+    let synced = false
+    while true {
+        let version = db.data_version()?
+        let stale = refill.now() - loaded >= MAX_STALE
+        if version != seen || stale {
+            if stale { accounts = refill.accounts()? }
+            seen = version
+            loaded = refill.now()
+            let apps = db.apps()?
+            icons = read_icons(apps, icons, mut tried)
+            let used: Vec<AccountUse> = []
+            for a in accounts { used.push(AccountUse { account: a.clone(), used: db.app_ids_used(a.team)? }) }
+            tell(events, .Loaded { snap: Snapshot { accounts: used, apps, targets: db.targets()?, icons: icons.clone() } })
+        }
+        // After the first load, so a slow device list doesn't hold the window back.
+        if stale || !synced {
+            synced = true
+            sync_devices(db)
+        }
+        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+    }
+}
+
+/// Keeps device names and kinds current (devices get renamed). Best effort: devicectl may be briefly
+/// unavailable, and stale names are harmless.
+priv fn sync_devices(db: refill.Db) needs { refill.Sql, refill.Paths, std.sys.Fs, std.sys.Process } {
+    let .Ok(devices) = try refill.devices() else { return }
+    for d in devices { db.update_device(d.udid, d.name, d.kind) ?? () }
+}
+
+/// Every app's icon, decoding only files that changed since `known`. An app without an icon file gets
+/// it extracted from its stored IPA, once (`tried`): not every IPA has one.
+priv fn read_icons(apps: [refill.App], known: [Icon], mut tried: Vec<i64>) -> Vec<Icon>
+    needs { refill.Paths, Mac, std.sys.Fs, std.sys.Process } {
+    let icons: Vec<Icon> = []
+    for app in apps {
+        let path = refill.icon_path(app.id)
+        if !refill.exists(path) && !tried.contains(app.id) {
+            tried.push(app.id)
+            let _ = refill.extract_icon(app.ipa, path) ?? false
+        }
+        let .Ok(stat) = try std.sys.Fs.stat(path) else { continue }
+        let modified = stat.modified.ns
+        let cached = false
+        for k in known {
+            if k.app_id == app.id && k.modified == modified {
+                icons.push(k.clone())
+                cached = true
+            }
+        }
+        if !cached && load_icon(path) is .Some(rgba) { icons.push(Icon { app_id: app.id, modified, rgba }) }
+    }
+    icons
+}
+
+/// Runs jobs one at a time, reporting what each one changed.
+priv fn work(jobs: std.sync.Channel<Job>, events: std.sync.Channel<Event>)
+    needs { refill.Sql, refill.Paths, Mac, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    while true {
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => return }
+        match try do_job(job) {
+            .Ok(reply) => if reply is .Some(e) { tell(events, e.clone()) }
+            .Err(e) => {
+                if job is .AddIpa { .. } | .Replace { .. } | .Register { .. } | .AddDevices { .. } { tell(events, .Added) }
+                tell(events, .Failed { message: e.message.clone() })
+            }
+        }
+    }
+}
+
+priv fn do_job(job: Job) -> Option<Event>
+    needs { refill.Sql, refill.Paths, std.sys.Fs, std.sys.Process } fails { refill.Failure } {
+    let db = refill.Db.open(refill.db_path())?
+    defer refill.Db.close(move db)
+    match job {
+        .ListDevices => .Some(.Devices { list: refill.devices()? })
+        .AddIpa { ipa } => {
+            let info = refill.ipa_info(ipa)?
+            if refill.known_app(db, info.bundle_id)? is .Some(app) {
+                refill.replace_app(db, app, ipa)?
+                .Some(.Added)
+            } else {
+                .Some(.NewIpa { ipa: ipa.clone() })
+            }
+        }
+        .Replace { app, ipa } => { refill.replace_app(db, app, ipa)?; .Some(.Added) }
+        .Register { ipa, team, udids } => { let _ = refill.register_app(db, ipa, team, udids)?; .Some(.Added) }
+        .AddDevices { app_id, devices } => { refill.add_devices(db, app_id, devices)?; .Some(.Added) }
+        .Reinstall { app_id, udid } => { db.request_reinstall(app_id, udid)?; .None }
+        .StopRefreshing { app_id, udid } => { db.remove_target(app_id, udid)?; .None }
+        .Uninstall { app_id, udid } => { db.request_uninstall(app_id, udid)?; .None }
+        .RemoveApp { app_id } => { refill.remove_app(db, app_id)?; .None }
+        .OpenAtLogin { on } => {
+            let exe = std.sys.Process.self_path() catch { e => fail refill.io(e) }
+            refill.set_open_at_login(on, exe)?
+            .Some(.OpensAtLogin { on })
+        }
+        .OpenXcode => { let _ = refill.run("/usr/bin/open", ["-a", "Xcode"])?; .None }
+    }
+}

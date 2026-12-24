@@ -1,0 +1,230 @@
+/// Keeping targets installed: which ones are due, refreshing them, and the agent loop that does it
+/// continuously inside the app.
+namespace refill
+
+/// Refresh installs expiring within this many seconds. Free profiles last 7 days, so this gives
+/// four days of retries if a device is away.
+pub const REFRESH_WITHIN: i64 = 259_200
+/// Wait this many seconds before retrying a target that failed (usually an unreachable device).
+pub const RETRY_AFTER: i64 = 300
+/// How often, in seconds, the agent checks devices for apps the user deleted.
+priv const CHECK_INSTALLED: i64 = 600
+/// How often, in seconds, the agent checks for due targets. Checking is a DB read; devices are
+/// only listed when something is due.
+priv const TICK: i64 = 3
+
+/// Outcome per target, for logging.
+pub struct Outcome {
+    pub app: str
+    pub device: str
+    pub error: Option<str>
+}
+
+/// Whether a target needs work: a reinstall request, an uninstall, or an install that is missing or
+/// expiring soon; not in failure backoff.
+pub fn is_due(t: Target, at: i64) -> bool {
+    let backing_off = !(t.last_error is .None) && (t.last_attempt ?? 0) > at - RETRY_AFTER
+    let expiring = (t.expires ?? 0) < at + REFRESH_WITHIN
+    (t.force || t.uninstall || (expiring && !t.missing)) && !backing_off
+}
+
+/// Signed targets that share a device.
+priv struct Batch {
+    udid: str
+    items: Vec<Ready>
+}
+priv struct Ready {
+    target: Target
+    signed: Signed
+}
+
+/// Refreshes due targets (or all with `force`) on paired devices. Uninstalls, provisioning and
+/// signing run one at a time, since they share Xcode's profile cache and the App ID budget.
+/// Installs then run in parallel across devices, one at a time per device.
+pub fn refresh(db: Db, force: bool) -> Vec<Outcome>
+    needs { Sql, std.sys.Fs, std.sys.Process, std.sys.Clock, Paths, std.tasks.Tasks } fails { Failure } {
+    let outcomes: Vec<Outcome> = []
+    let at = now()
+    let due: Vec<Target> = []
+    for t in db.targets()? { if force || is_due(t, at) { due.push(t.clone()) } }
+    if due.is_empty() { return outcomes }
+
+    let signed_in = accounts()?
+    let template = template_dir()?
+    let paired = devices()?
+    let batches: Vec<Batch> = []
+    for t in due {
+        if !paired.any({ d => d.udid == t.udid }) { continue }
+        if t.uninstall {
+            if (try uninstall_target(db, t)).err() is .Some(e) { outcomes.push(record(db, t, .Err(e))?) }
+            continue
+        }
+        // A scheduled refresh of an installed app first checks it's still there, so an app the user
+        // deleted since the last check isn't put back. "Reinstall now" skips this.
+        if !(t.expires is .None) && !t.force && is_deleted(t) {
+            db.set_missing(t.app.id, t.udid, true)?
+            continue
+        }
+        match move try sign_target(db, signed_in, template, t) {
+            .Ok(signed) => add_to_batch(mut batches, Ready { target: t.clone(), signed })
+            .Err(e) => outcomes.push(record(db, t, .Err(e))?)
+        }
+    }
+
+    for done in std.tasks.par_map(batches, { b => install_batch(b) }) {
+        for o in done { outcomes.push(o.clone()) }
+    }
+    outcomes
+}
+
+priv fn add_to_batch(mut batches: Vec<Batch>, move item: Ready) {
+    for i in 0..batches.len() {
+        if batches[i].udid == item.target.udid {
+            batches[i].items.push(move item)
+            return
+        }
+    }
+    batches.push(Batch { udid: item.target.udid.clone(), items: [move item] })
+}
+
+/// Whether the device can be asked and says the app is gone.
+priv fn is_deleted(t: Target) -> bool needs { std.sys.Fs, std.sys.Process, Paths } {
+    match try installed_apps(t.udid) {
+        .Ok(ids) => !ids.contains(t.app.bundle_id)
+        .Err(_) => false
+    }
+}
+
+/// Provisions and signs one target for its device.
+priv fn sign_target(db: Db, signed_in: [Account], template: str, t: Target) -> Signed
+    needs { Sql, std.sys.Fs, std.sys.Process, std.sys.Clock, Paths } fails { Failure } {
+    let account = account_for(signed_in, t.app.team)?
+    db.set_phase(t.app.id, t.udid, .Signing)?
+    let signer = Signer { template: template.clone(), account, min_validity: REFRESH_WITHIN }
+    let signed = signer.sign(db, t.app.ipa, t.udid, t.app.bundle_id)?
+    errdefer drop_dir(signed.dir)
+    for id in signed.bundle_ids { db.record_app_id(t.app.team, id, now())? }
+    if signed.bundle_ids[0] != t.app.bundle_id { db.set_bundle_id(t.app.id, signed.bundle_ids[0])? }
+    signed
+}
+
+/// Installs signed targets that share a device, in order, on the calling thread.
+priv fn install_batch(b: Batch) -> Vec<Outcome>
+    needs { Sql, std.sys.Fs, std.sys.Process, std.sys.Clock, Paths } {
+    let outcomes: Vec<Outcome> = []
+    for item in b.items {
+        let t = item.target
+        defer drop_dir(item.signed.dir)
+        // A database failure here leaves nowhere to record the result but the log.
+        outcomes.push(install_one(t, item.signed) catch {
+            e => Outcome { app: t.app.name.clone(), device: t.device_name.clone(), error: .Some(e.message) }
+        })
+    }
+    outcomes
+}
+
+priv fn install_one(t: Target, signed: Signed) -> Outcome
+    needs { Sql, std.sys.Process, std.sys.Clock, Paths } fails { Failure } {
+    let db = Db.open(db_path())?
+    defer Db.close(move db)
+    db.set_phase(t.app.id, t.udid, .Installing)?
+    match try install_app(t.udid, signed.app) {
+        .Ok(_) => record(db, t, .Ok(signed.expires))?
+        .Err(e) => record(db, t, .Err(e.clone()))?
+    }
+}
+
+/// Records an install attempt's result (new expiry or error) and returns it for logging.
+priv fn record(db: Db, t: Target, move result: Result<i64, Failure>) -> Outcome
+    needs { Sql, std.sys.Clock } fails { Failure } {
+    db.record_install(t.app.id, t.udid, result)?
+    let error: Option<str> = match result {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.message.clone())
+    }
+    Outcome { app: t.app.name.clone(), device: t.device_name.clone(), error }
+}
+
+/// Marks installed targets whose app is no longer on the device (the user deleted it), and clears
+/// the mark when it's back. Devices that can't be reached are skipped.
+pub fn check_installed(db: Db) needs { Sql, std.sys.Fs, std.sys.Process, Paths } fails { Failure } {
+    let targets: Vec<Target> = []
+    let udids: Vec<str> = []
+    for t in db.targets()? {
+        if t.expires is .None || !(t.phase is .None) || t.uninstall { continue }
+        targets.push(t.clone())
+        if !udids.contains(t.udid) { udids.push(t.udid.clone()) }
+    }
+    for udid in udids {
+        let .Ok(installed) = try installed_apps(udid) else { continue }
+        for t in targets {
+            if t.udid == udid { db.set_missing(t.app.id, udid, !installed.contains(t.app.bundle_id))? }
+        }
+    }
+}
+
+/// Uninstalls one target (skipping the device if the app was never installed or is already gone)
+/// and forgets it. The app stays registered.
+priv fn uninstall_target(db: Db, t: Target) needs { Sql, std.sys.Process } fails { Failure } {
+    if !(t.expires is .None) && !t.missing {
+        db.set_phase(t.app.id, t.udid, .Uninstalling)?
+        uninstall_app(t.udid, t.app.bundle_id)?
+    }
+    db.remove_target(t.app.id, t.udid)?
+}
+
+/// Runs forever: waits for the agent lock (one worker across running copies of Refill), then
+/// refreshes due targets every [[TICK]] and checks for apps deleted on devices every
+/// [[CHECK_INSTALLED]]. Errors are logged, never fatal.
+pub fn agent() needs { Sql, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, Paths, std.tasks.Tasks } {
+    while true {
+        let ran = try {
+            if try_lock()? is .Some(lock) {
+                defer std.sys.Fs.close_quiet(move lock)
+                agent_loop()?
+            }
+        }
+        if ran.err() is .Some(e) { log("agent: ${e.message}") }
+        std.sys.Clock.sleep(std.time.seconds(30))
+    }
+}
+
+priv fn agent_loop()
+    needs { Sql, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, Paths, std.tasks.Tasks } fails { Failure } {
+    let db = Db.open(db_path())?
+    defer Db.close(move db)
+    db.clear_phases()?
+    let checked: i64 = 0
+    while true {
+        if now() - checked >= CHECK_INSTALLED {
+            if (try check_installed(db)).err() is .Some(e) { log("checking installed apps: ${e.message}") }
+            checked = now()
+        }
+        match try refresh(db, false) {
+            .Ok(outcomes) => for o in outcomes { log(o.line()) }
+            .Err(e) => log("refresh: ${e.message}")
+        }
+        std.sys.Clock.sleep(std.time.seconds(TICK))
+    }
+}
+
+/// `App on Device: installed`, or the error.
+pub fn Outcome.line(o: Outcome) -> str { "${o.app} on ${o.device}: ${o.error ?? "installed"}" }
+
+pub fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+/// The agent lock, if no other process holds it. Released when the descriptor is closed.
+pub fn try_lock() -> Option<std.os.Fd> needs { std.sys.Fs, Paths } fails { Failure } {
+    make_dir(Paths.data())?
+    let path = "${Paths.data()}/agent.lock"
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch { e => fail io(e) }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
+        .Ok(_) => .Some(move fd)
+        .Err(e) => {
+            if !(e.kind is .WouldBlock) { fail io(e) }
+            std.sys.Fs.close_quiet(move fd)
+            .None
+        }
+    }
+}

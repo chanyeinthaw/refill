@@ -1,0 +1,149 @@
+/// A small typed layer over the system SQLite (`native/sqlite.c`).
+namespace refill
+
+pub shareable extern service Sql {
+    priv fn open(path: [u8], mut ok: i32) -> u64 = "refill_sql_open"
+    priv fn close(db: u64) = "refill_sql_close"
+    priv fn busy_timeout(db: u64, ms: i32) -> i32 = "refill_sql_busy_timeout"
+    priv fn prepare(db: u64, sql: [u8], mut used: u64, mut ok: i32) -> u64 = "refill_sql_prepare"
+    priv fn bind_text(st: u64, i: i32, text: [u8]) -> i32 = "refill_sql_bind_text"
+    priv fn bind_int(st: u64, i: i32, n: i64) -> i32 = "refill_sql_bind_int"
+    priv fn bind_null(st: u64, i: i32) -> i32 = "refill_sql_bind_null"
+    priv fn step(st: u64) -> i32 = "refill_sql_step"
+    priv fn finalize(st: u64) = "refill_sql_finalize"
+    priv fn is_null(st: u64, i: i32) -> i32 = "refill_sql_is_null"
+    priv fn int(st: u64, i: i32) -> i64 = "refill_sql_int"
+    priv fn text(st: u64, i: i32, mut out: [u8]) -> u64 = "refill_sql_text"
+    priv fn error(db: u64, mut out: [u8]) -> u64 = "refill_sql_error"
+    priv fn last_id(db: u64) -> i64 = "refill_sql_last_id"
+}
+
+/// An open database connection. Linear: give it back with [[Db.close]].
+pub linear struct Db {
+    priv handle: u64
+}
+
+/// A value bound to a `?` parameter.
+pub enum Arg {
+    Text(str)
+    Int(i64)
+    Null
+}
+
+/// The row a query is on; read columns by position.
+@derive(Copy)
+pub struct Row { priv st: u64 }
+
+pub fn Row.text(r: Row, i: i32) -> str needs { Sql } {
+    let buf = Vec.filled<u8>(256, 0)
+    let n = Sql.text(r.st, i, mut buf)
+    if n > buf.len() {
+        buf = Vec.filled<u8>(n, 0)
+        let _ = Sql.text(r.st, i, mut buf)
+    }
+    std.text.from_utf8_lossy(buf.view_of()[..n])
+}
+pub fn Row.int(r: Row, i: i32) -> i64 needs { Sql } { Sql.int(r.st, i) }
+pub fn Row.bool(r: Row, i: i32) -> bool needs { Sql } { Sql.int(r.st, i) != 0 }
+pub fn Row.opt_text(r: Row, i: i32) -> Option<str> needs { Sql } {
+    if Sql.is_null(r.st, i) != 0 { .None } else { .Some(r.text(i)) }
+}
+pub fn Row.opt_int(r: Row, i: i32) -> Option<i64> needs { Sql } {
+    if Sql.is_null(r.st, i) != 0 { .None } else { .Some(r.int(i)) }
+}
+
+priv fn sql_failure(handle: u64, doing: str) -> Failure needs { Sql } {
+    let buf = Vec.filled<u8>(1024, 0)
+    let n = std.num.min(Sql.error(handle, mut buf), buf.len())
+    Failure { message: "$doing: ${std.text.from_utf8_lossy(buf.view_of()[..n])}" }
+}
+
+pub fn Db.connect(path: str) -> Db needs { Sql } fails { Failure } {
+    let ok: i32 = 0
+    let handle = Sql.open(path, mut ok)
+    if ok == 0 {
+        let why = sql_failure(handle, "opening $path")
+        Sql.close(handle)
+        fail why
+    }
+    let _ = Sql.busy_timeout(handle, 5000)
+    Db { handle }
+}
+
+pub fn Db.close(move db: Db) needs { Sql } {
+    let Db { handle } = move db
+    Sql.close(handle)
+}
+
+/// Runs every statement in `sql`, which takes no parameters.
+pub fn Db.script(db: Db, sql: str) needs { Sql } fails { Failure } {
+    let at: u64 = 0
+    while at < sql.len() {
+        let used: u64 = 0
+        let ok: i32 = 1
+        let st = Sql.prepare(db.handle, sql[at..], mut used, mut ok)
+        if ok == 0 { fail sql_failure(db.handle, "database") }
+        if st == 0 { return }
+        defer Sql.finalize(st)
+        finish(db, st)?
+        at += used
+    }
+}
+
+/// Steps `st` to its end, ignoring rows.
+priv fn finish(db: Db, st: u64) needs { Sql } fails { Failure } {
+    let rc = Sql.step(st)
+    while rc == 1 { rc = Sql.step(st) }
+    if rc < 0 { fail sql_failure(db.handle, "database") }
+}
+
+priv fn prepare(db: Db, sql: str, args: [Arg]) -> u64 needs { Sql } fails { Failure } {
+    let used: u64 = 0
+    let ok: i32 = 1
+    let st = Sql.prepare(db.handle, sql, mut used, mut ok)
+    if ok == 0 { fail sql_failure(db.handle, "database") }
+    for i in 0..args.len() {
+        let slot = (i + 1).to_i32()
+        let bound = match args[i] {
+            .Text(s) => Sql.bind_text(st, slot, s)
+            .Int(n) => Sql.bind_int(st, slot, n)
+            .Null => Sql.bind_null(st, slot)
+        }
+        if bound == 0 {
+            let why = sql_failure(db.handle, "database")
+            Sql.finalize(st)
+            fail why
+        }
+    }
+    st
+}
+
+/// Runs one statement that returns no rows.
+pub fn Db.exec(db: Db, sql: str, args: [Arg]) needs { Sql } fails { Failure } {
+    let st = prepare(db, sql, args)?
+    defer Sql.finalize(st)
+    finish(db, st)?
+}
+
+/// Runs a query and reads each row with `read`.
+pub fn Db.query<T>(db: Db, sql: str, args: [Arg], read: Row -> T) -> Vec<T> needs { Sql } fails { Failure } {
+    let st = prepare(db, sql, args)?
+    defer Sql.finalize(st)
+    let rows: Vec<T> = []
+    let rc = Sql.step(st)
+    while rc == 1 {
+        rows.push(read(Row { st }))
+        rc = Sql.step(st)
+    }
+    if rc < 0 { fail sql_failure(db.handle, "database") }
+    rows
+}
+
+/// The single integer a query returns.
+pub fn Db.query_int(db: Db, sql: str, args: [Arg]) -> i64 needs { Sql } fails { Failure } {
+    let rows = db.query<i64>(sql, args) { r => r.int(0) }?
+    if rows.is_empty() { bail("database: no rows")? }
+    rows[0]
+}
+
+pub fn Db.last_id(db: Db) -> i64 needs { Sql } { Sql.last_id(db.handle) }

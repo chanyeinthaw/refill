@@ -1,0 +1,160 @@
+/// Provisioning profiles in Xcode's cache.
+namespace refill
+
+/// A decoded `.mobileprovision`. Only the fields Refill needs.
+pub struct Profile {
+    pub path: str
+    /// `TEAMID.bundle.id`, or `TEAMID.*` for wildcard profiles.
+    pub app_id: str
+    /// Unix seconds.
+    pub created: i64
+    pub expires: i64
+    pub devices: Vec<str>
+    /// The entitlements dictionary as plist XML (`<dict>…</dict>`).
+    pub entitlements: str
+}
+
+/// What follows `<key>key</key>` in plist XML, trimmed.
+priv fn after_key(xml: str, key: str) -> Option<str> {
+    let .Some(rest) = after_first(xml, "<key>$key</key>") else { return .None }
+    .Some(rest.trim())
+}
+
+/// The text of the `<tag>` element `s` starts with.
+priv fn element(s: str, tag: str) -> Option<str> {
+    let .Some(body) = after(s, "<$tag>") else { return .None }
+    let end = body.find("</$tag>") catch { NotFound => return .None }
+    .Some(unescape(body[..end].clone()))
+}
+
+priv fn unescape(s: str) -> str {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+/// The scalar at `key` when it's written as `<tag>`.
+priv fn scalar(xml: str, key: str, tag: str) -> Option<str> {
+    let .Some(rest) = after_key(xml, key) else { return .None }
+    element(rest, tag)
+}
+
+priv fn date(xml: str, key: str) -> Option<i64> {
+    let .Some(text) = scalar(xml, key, "date") else { return .None }
+    let t = std.time.parse_rfc3339(text) catch { std.Malformed { .. } => return .None }
+    .Some(t.ns / 1_000_000_000)
+}
+
+/// The strings of the array at `key`; empty when there is none.
+priv fn strings(xml: str, key: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(rest) = after_key(xml, key) else { return found }
+    let .Some(body) = after(rest, "<array>") else { return found }
+    let end = body.find("</array>") ?? 0
+    for part in body[..end].clone().split("<string>") {
+        let close = part.find("</string>") catch { NotFound => continue }
+        found.push(unescape(part[..close].clone()))
+    }
+    found
+}
+
+/// The `<dict>…</dict>` at `key`, nested dictionaries included.
+priv fn dictionary(xml: str, key: str) -> Option<str> {
+    let .Some(rest) = after_key(xml, key) else { return .None }
+    if !rest.starts_with("<dict>") { return .None }
+    let depth: u64 = 0
+    let at: u64 = 0
+    while at < rest.len() {
+        let tail: view str = rest[at..]
+        let close = tail.find("</dict>") catch { NotFound => return .None }
+        let open = tail.find("<dict>") ?? std.u64.MAX
+        if open < close {
+            depth += 1
+            at += open + 6
+        } else {
+            depth -= 1
+            at += close + 7
+            if depth == 0 { return .Some(rest[..at].clone()) }
+        }
+    }
+    .None
+}
+
+/// Reads a profile from its plist XML, as `security cms -D` prints it.
+pub fn parse_profile(path: str, xml: str) -> Profile fails { Failure } {
+    let unreadable = Failure { message: "parsing $path: not a provisioning profile" }
+    let .Some(entitlements) = dictionary(xml, "Entitlements") else { fail unreadable }
+    let .Some(created) = date(xml, "CreationDate") else { fail unreadable }
+    let .Some(expires) = date(xml, "ExpirationDate") else { fail unreadable }
+    Profile {
+        path: path.clone()
+        app_id: scalar(entitlements, "application-identifier", "string") ?? ""
+        created
+        expires
+        devices: strings(xml, "ProvisionedDevices")
+        entitlements
+    }
+}
+
+pub fn load_profile(path: str) -> Profile needs { std.sys.Process } fails { Failure } {
+    parse_profile(path, run_text("/usr/bin/security", ["cms", "-D", "-i", path.clone()])?)?
+}
+
+/// Writes the entitlements to sign with to `path`: the profile's own, with the wildcard keychain
+/// group narrowed to this app the way Xcode does it.
+pub fn write_entitlements(p: Profile, path: str) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    write_file(path, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">
+${p.entitlements}
+</plist>
+")?
+    if p.app_id == "" { return }
+    let _ = run("/usr/bin/plutil", ["-replace", "keychain-access-groups", "-json", "[\"${p.app_id}\"]", path.clone()])?
+}
+
+/// Where Xcode keeps the profiles it fetches.
+priv fn profiles_dir() -> str needs { Paths } {
+    "${Paths.home()}/Library/Developer/Xcode/UserData/Provisioning Profiles"
+}
+
+/// Profiles Refill set aside so Xcode fetches fresh ones (kept, not deleted).
+pub fn stale_dir() -> str needs { Paths } { "${Paths.data()}/stale-profiles" }
+
+/// Every profile in `dir`; none when it doesn't exist.
+priv fn profiles_in(dir: str) -> Vec<Profile> needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let found: Vec<Profile> = []
+    if !exists(dir) { return found }
+    for e in list_dir(dir)? {
+        if e.name.ends_with(".mobileprovision") { found.push(load_profile("$dir/${e.name}")?) }
+    }
+    found
+}
+
+/// Whether Xcode has ever fetched a profile for `team.bundle_id` (so the App ID already exists).
+/// Includes profiles Refill set aside.
+pub fn any_cached(team: str, bundle_id: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, Paths } fails { Failure } {
+    let want = "$team.$bundle_id"
+    for p in profiles_in(profiles_dir())? { if p.app_id == want { return true } }
+    for p in profiles_in(stale_dir())? { if p.app_id == want { return true } }
+    false
+}
+
+/// The newest unexpired profile for exactly `team.bundle_id` that includes `udid`.
+pub fn find_profile(team: str, bundle_id: str, udid: str) -> Option<Profile>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Paths } fails { Failure } {
+    newest(profiles_in(profiles_dir())?, "$team.$bundle_id", udid, now())
+}
+
+/// The most recently created of `all` that signs `app_id` on `udid` and is valid at `at`.
+pub fn newest(all: [Profile], app_id: str, udid: str, at: i64) -> Option<Profile> {
+    let best: Option<Profile> = .None
+    for p in all {
+        if p.app_id != app_id || p.expires <= at || !p.devices.contains(udid) { continue }
+        let newer = match best {
+            .Some(b) => p.created > b.created
+            .None => true
+        }
+        if newer { best = .Some(p.clone()) }
+    }
+    best
+}

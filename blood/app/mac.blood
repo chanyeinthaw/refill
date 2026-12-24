@@ -1,0 +1,75 @@
+/// The app's own AppKit calls (`native/mac.m`), typed.
+namespace app
+
+pub shareable extern service Mac {
+    fn start() = "refill_mac_start"
+    fn wake() = "refill_mac_wake"
+    fn drain() = "refill_mac_drain"
+    fn activate() = "refill_mac_activate"
+    fn dress(band: f32, controls: f32) = "refill_mac_dress"
+    priv fn take_action() -> i32 = "refill_mac_take_action"
+    priv fn menu(items: [u8]) -> i32 = "refill_mac_menu"
+    priv fn pick_ipa(title: [u8], mut out: [u8]) -> u64 = "refill_mac_pick_ipa"
+    priv fn icon(path: [u8], side: u32, mut out: [u8]) -> i32 = "refill_mac_icon"
+}
+
+/// What was chosen in the menu bar item's menu.
+@derive(Copy)
+pub enum TrayAction { Open, Quit }
+
+pub fn take_tray_action() -> Option<TrayAction> needs { Mac } {
+    let a = Mac.take_action()
+    if a == 1 { return .Some(.Open) }
+    if a == 2 { return .Some(.Quit) }
+    .None
+}
+
+/// One entry of a native menu; choosing it sends `msg`.
+pub enum MenuItem {
+    Action { label: str, msg: Msg, enabled: bool = true, danger: bool = false, checked: bool = false }
+    /// Shown but not selectable, with a count on the right.
+    Info { label: str, badge: str }
+    Header { label: str }
+    Separator
+}
+
+/// Shows a menu at the pointer and waits for a choice.
+pub fn choose(items: [MenuItem]) -> Option<Msg> needs { Mac } {
+    let spec = ""
+    for item in items {
+        match item {
+            .Action { label, enabled, danger, checked, .. } => {
+                let flags = (if enabled { 0u32 } else { 1u32 }) + (if danger { 2u32 } else { 0u32 }) + (if checked { 4u32 } else { 0u32 })
+                spec.push("$flags\t\t${one_line(label)}\n")
+            }
+            .Info { label, badge } => spec.push("0\t$badge\t${one_line(label)}\n")
+            .Header { label } => spec.push("8\t\t${one_line(label)}\n")
+            .Separator => spec.push("16\t\t\n")
+        }
+    }
+    let picked = Mac.menu(spec)
+    if picked <= 0 { return .None }
+    match items[picked.to_u64() - 1] {
+        .Action { msg, .. } => .Some(msg.clone())
+        _ => .None
+    }
+}
+
+priv fn one_line(s: str) -> str { s.replace("\n", " ").replace("\t", " ") }
+
+/// Asks for an IPA file; none when cancelled.
+pub fn pick_ipa(title: str) -> Option<str> needs { Mac } {
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = Mac.pick_ipa(title, mut buf)
+    if n == 0 { .None } else { .Some(std.text.from_utf8_lossy(buf.view_of()[..n])) }
+}
+
+/// Pixels per side of a decoded app icon: 24 pt at 3x.
+pub const ICON_SIDE: u32 = 72
+
+/// The icon at `path` as RGBA, if it's a readable image.
+pub fn load_icon(path: str) -> Option<Vec<u8>> needs { Mac } {
+    let side = ICON_SIDE.to_u64()
+    let rgba = Vec.filled<u8>(side * side * 4, 0)
+    if Mac.icon(path, ICON_SIDE, mut rgba) == 0 { .None } else { .Some(rgba) }
+}

@@ -1,0 +1,19 @@
+/// Refill Blood.app: the menu bar app that shows and refreshes everything.
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [
+        Dep { name: "core", allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["refill_mac_*"]
+        macos: Link {
+            c_sources: ["native/mac.m"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "ImageIO", "UniformTypeIdentifiers"]
+        }
+    }
+}

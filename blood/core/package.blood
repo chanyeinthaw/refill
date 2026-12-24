@@ -1,0 +1,13 @@
+/// Everything behind Refill's UI and CLI: provisioning, signing, devices, accounts, the database
+/// and the refresh agent.
+Package {
+    name: "core"
+    ffi: Ffi {
+        symbols: ["refill_sql_*"]
+        macos: Link {
+            c_sources: ["native/sqlite.c"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            libs: ["sqlite3"]
+        }
+    }
+}

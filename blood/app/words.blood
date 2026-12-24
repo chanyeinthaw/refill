@@ -1,0 +1,85 @@
+/// How installs and errors read in the window.
+namespace app
+
+/// How a line of status is coloured.
+@derive(Copy, Eq)
+pub enum Tone { Strong, Weak, Accent, Warning, Danger }
+
+@derive(Eq)
+pub struct Line {
+    pub text: str
+    pub tone: Tone
+}
+
+/// Days left on the install, or none if it was never installed. Amber from two days out, red once
+/// expired.
+pub fn expiry(t: refill.Target, now: i64) -> Option<Line> {
+    let .Some(e) = t.expires else { return .None }
+    if e <= now { return .Some(Line { text: "Expired", tone: .Danger }) }
+    // Rounded to the nearest day.
+    let days = (e - now + 43_200) / 86_400
+    if days == 0 { return .Some(Line { text: "Expires today", tone: .Warning }) }
+    if days == 1 { return .Some(Line { text: "1 day left", tone: .Warning }) }
+    .Some(Line { text: "$days days left", tone: if days == 2 { .Warning } else { .Strong } })
+}
+
+priv fn contains_any(s: str, needles: [str]) -> bool {
+    for n in needles { if s.contains(n) { return true } }
+    false
+}
+
+/// A device error in a few words; known devicectl and xcodebuild failures get plain names.
+pub fn friendly(error: str) -> str {
+    let lower = std.text.lower(error)
+    if contains_any(lower, ["not reachable", "error 4000", "unable to connect", "timed out", "offline",
+        "unable to find a destination"]) { return "Not reachable" }
+    // CoreDeviceError 10003 / RemotePairingError 1016: "…because the device was still locked."
+    if contains_any(lower, ["device was still locked", "device is locked", "not been unlocked", "error 10003"]) {
+        return "Device is locked"
+    }
+    // iOS: "…reached the maximum number of installed apps using a free developer profile".
+    if lower.contains("maximum number of installed apps") { return "Too many free apps on this device" }
+    if contains_any(lower, ["no accounts:", "not signed in to team"]) { return "Sign in to Xcode" }
+
+    // A failed command starts with `"tool" "args" exited with ...`; prefer the tool's own error line.
+    let lines: Vec<str> = []
+    for l in error.lines() { if l.trim() != "" { lines.push(l.trim().clone()) } }
+    let best = lines.get(0) ?? ""
+    for l in lines { if !l.contains(" exited with ") { best = l.clone(); break } }
+    for l in lines {
+        if l.starts_with("ERROR:") || l.starts_with("error:") || l.contains(": error:") { best = l.clone(); break }
+    }
+    let msg = refill.after_first(best, ": error:") ?? best
+    msg = refill.after(msg, "ERROR:") ?? msg
+    msg = refill.after(msg, "error:") ?? msg
+    msg.trim().clone()
+}
+
+pub fn ago(secs: i64) -> str {
+    if secs < 60 { return "just now" }
+    if secs < 3_600 { return "${secs / 60} min ago" }
+    if secs < 86_400 { return "${secs / 3_600} h ago" }
+    "${secs / 86_400} days ago"
+}
+
+/// The line under a device's name: what's happening, or what happened last.
+pub fn detail(t: refill.Target, now: i64) -> Line {
+    if t.phase is .Some(p) {
+        return match p {
+            .Signing => Line { text: "Signing…", tone: .Accent }
+            .Installing => Line { text: "Installing…", tone: .Accent }
+            .Uninstalling => Line { text: "Uninstalling…", tone: .Danger }
+        }
+    }
+    if t.uninstall && t.last_error is .None { return Line { text: "Waiting to uninstall", tone: .Weak } }
+    if t.missing && !t.force { return Line { text: "Deleted on device · not refreshing", tone: .Weak } }
+    if t.last_error is .Some(e) {
+        let left = (t.last_attempt ?? 0) + refill.RETRY_AFTER - now
+        let retry = if left > 0 { "retrying in ${(left + 59) / 60} min" } else { "retrying" }
+        return Line { text: "${friendly(e)} · $retry", tone: .Danger }
+    }
+    if t.force { return Line { text: "Waiting to reinstall", tone: .Weak } }
+    if t.expires is .None { return Line { text: "Waiting to install", tone: .Weak } }
+    if t.last_attempt is .Some(at) { return Line { text: "Refreshed ${ago(now - at)}", tone: .Weak } }
+    Line { text: "Installed", tone: .Weak }
+}
