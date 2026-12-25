@@ -23,7 +23,7 @@ cd refill
 ./scripts/bundle.sh --install
 ```
 
-This builds `Refill.app` and the `refill` CLI in `build`, and copies the app to `/Applications`.
+This builds `Refill.app`, with the `refill` CLI inside it, and copies it to `/Applications`.
 Quit Refill before reinstalling it.
 
 ## Use
@@ -84,16 +84,20 @@ account has its own App ID limit.
 
 ## Command line
 
-The `refill` CLI shares the app's database and is meant for debugging:
+`Refill.app/Contents/Helpers/refill` controls everything the app does, for scripts and agents. It
+prints JSON only; a failure prints `{"error": "…"}` and exits 1. Run `refill --help` for the
+commands.
 
 ```sh
-build/refill status
-build/refill accounts
-build/refill devices
+refill=/Applications/Refill.app/Contents/Helpers/refill
+$refill status
+$refill add ~/Downloads/App.ipa --device "Pinn's iPad"
+$refill reinstall App "Pinn's iPad" && $refill wait App "Pinn's iPad"
 ```
 
-`refill refresh` doesn't run while Refill.app is running, because only one copy refreshes at a
-time.
+The CLI and the app share one database. Requests such as `reinstall` and `uninstall` are carried
+out by the running app, and `wait` returns when they finish. `refresh` does the work itself only
+when the app isn't running.
 
 ## Project layout
 
@@ -103,10 +107,10 @@ time.
 | `core/native/sqlite.c` | Bindings to the system SQLite |
 | `app` | Refill.app, built with Blood's `ui` package |
 | `app/native/mac.m` | The menu bar icon, native menus, file picker, and window setup |
-| `cli` | The debugging CLI |
+| `cli` | The `refill` CLI |
 | `template` | The Xcode project used to fetch profiles (generated from `project.yml` with XcodeGen). `core/template.blood` embeds a copy |
 | `assets` | App and menu bar icons (SVG sources and generated files) |
-| `scripts/bundle.sh` | Builds `Refill.app` and the CLI |
+| `scripts/bundle.sh` | Builds `Refill.app` with the CLI inside |
 
 ## License
 

@@ -1,4 +1,4 @@
-/// `refill`: the debugging companion to the app. Shares its database.
+/// `refill`: controls the app from scripts and agents, printing JSON. Shares its database.
 Package {
     name: "refill_cli"
     entry: "refill_cli.main"

@@ -1,0 +1,144 @@
+/// The JSON the CLI prints. Times are RFC 3339 UTC strings.
+namespace refill_cli
+
+@derive(std.Json)
+pub struct TargetOut {
+    pub udid: str
+    pub device: str
+    /// "iPhone", "iPad", …; empty until the device has been listed.
+    pub kind: str
+    /// One of [[state_of]]'s values.
+    pub state: str
+    /// When the latest successful install stops launching.
+    pub expires: Option<str>
+    pub last_attempt: Option<str>
+    /// The last attempt's error, until the next success.
+    pub error: Option<str>
+}
+
+@derive(std.Json)
+pub struct AppOut {
+    pub id: i64
+    pub name: str
+    /// The ID the app is signed as (the IPA's own, or renamed for the team).
+    pub bundle_id: str
+    pub team: str
+    pub targets: Vec<TargetOut>
+}
+
+@derive(std.Json)
+pub struct StatusOut {
+    /// Whether a running Refill.app is refreshing. Requests only take effect while it is.
+    pub agent_running: bool
+    pub open_at_login: bool
+    pub apps: Vec<AppOut>
+}
+
+@derive(std.Json)
+pub struct AccountOut {
+    pub team: str
+    pub apple_id: str
+    pub app_ids_used: i64
+    pub app_id_limit: i64
+}
+
+@derive(std.Json)
+pub struct DeviceOut {
+    pub udid: str
+    pub name: str
+    pub kind: str
+    pub tunnel_state: str
+}
+
+@derive(std.Json)
+pub struct LoginOut { pub open_at_login: bool }
+
+@derive(std.Json)
+pub struct RemovedOut { pub removed: AppOut }
+
+@derive(std.Json)
+pub struct RefreshOut {
+    /// True when this command refreshed; false when it queued the work for the running app.
+    pub ran_here: bool
+    /// The targets refreshed or queued, in their current state.
+    pub apps: Vec<AppOut>
+}
+
+@derive(std.Json)
+pub struct SignOut {
+    pub app: str
+    pub bundle_ids: Vec<str>
+    pub expires: str
+}
+
+@derive(std.Json)
+pub struct ErrorOut { pub error: str }
+
+/// What is happening to a target, most urgent first:
+/// `signing`, `installing`, `uninstalling` (the agent is on it now), `uninstall_queued`,
+/// `reinstall_queued`, `deleted_on_device` (not refreshed until reinstalled), `failed`,
+/// `not_installed`, `installed`.
+pub fn state_of(t: refill.Target) -> str {
+    if t.phase is .Some(p) {
+        return match p {
+            .Signing => "signing"
+            .Installing => "installing"
+            .Uninstalling => "uninstalling"
+        }
+    }
+    if t.uninstall { return "uninstall_queued" }
+    if t.force { return "reinstall_queued" }
+    if t.missing { return "deleted_on_device" }
+    if !(t.last_error is .None) { return "failed" }
+    if t.expires is .None { return "not_installed" }
+    "installed"
+}
+
+pub fn target_out(t: refill.Target) -> TargetOut {
+    TargetOut {
+        udid: t.udid.clone()
+        device: t.device_name.clone()
+        kind: t.device_kind.clone()
+        state: state_of(t)
+        expires: time(t.expires)
+        last_attempt: time(t.last_attempt)
+        error: t.last_error.clone()
+    }
+}
+
+/// `app` with those of `targets` that are its own.
+pub fn app_out(app: refill.App, targets: [refill.Target]) -> AppOut {
+    let mine: Vec<TargetOut> = []
+    for t in targets { if t.app.id == app.id { mine.push(target_out(t)) } }
+    AppOut { id: app.id, name: app.name.clone(), bundle_id: app.bundle_id.clone(), team: app.team.clone(), targets: mine }
+}
+
+/// Every app, or only `app_id`, with all its targets.
+pub fn apps_out(db: refill.Db, app_id: Option<i64>) -> Vec<AppOut> needs { refill.Sql } fails { refill.Failure } {
+    let targets = db.targets()?
+    let out: Vec<AppOut> = []
+    for a in db.apps()? {
+        if app_id is .Some(id) && id != a.id { continue }
+        out.push(app_out(a, targets))
+    }
+    out
+}
+
+/// The given targets grouped under their apps; apps without one of them are left out.
+pub fn grouped(db: refill.Db, targets: [refill.Target]) -> Vec<AppOut> needs { refill.Sql } fails { refill.Failure } {
+    let out: Vec<AppOut> = []
+    for a in db.apps()? {
+        let app = app_out(a, targets)
+        if !app.targets.is_empty() { out.push(app) }
+    }
+    out
+}
+
+pub fn date(secs: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1_000_000_000 }) }
+
+priv fn time(secs: Option<i64>) -> Option<str> {
+    match secs {
+        .Some(s) => .Some(date(s))
+        .None => .None
+    }
+}

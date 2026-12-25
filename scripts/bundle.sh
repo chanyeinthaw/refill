@@ -1,6 +1,6 @@
 #!/bin/sh
-# Builds build/Refill.app and the build/refill CLI. With --install, also copies the app
-# to /Applications.
+# Builds build/Refill.app, with the refill CLI in Contents/Helpers. With --install, also copies
+# the app to /Applications.
 set -eu
 cd "$(dirname "$0")/.."
 PATH="$HOME/.blood/bin:$PATH"
@@ -11,8 +11,9 @@ blood build app.main -o build/refill-app
 blood build refill_cli.main -o build/refill
 app="build/Refill.app"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
 mv build/refill-app "$app/Contents/MacOS/Refill"
+mv build/refill "$app/Contents/Helpers/refill"
 cp assets/Refill.icns "$app/Contents/Resources/Refill.icns"
 cp assets/tray.png "$app/Contents/Resources/tray.png"
 cat > "$app/Contents/Info.plist" <<PLIST
@@ -34,6 +35,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+codesign -f -s - "$app/Contents/Helpers/refill"
 codesign -f -s - "$app"
 echo "built $app"
 

@@ -1,24 +1,65 @@
-/// Debugging companion to Refill.app, which is the main way to use Refill. Shares its database.
+/// Controls Refill from scripts and agents. Prints one JSON value per run; failures print
+/// `{"error": …}` and exit 1. Shares the app's database: requests take effect through the running
+/// Refill.app's agent, and the window picks up changes within half a second.
 namespace refill_cli
 
 @derive(cli.Command)
-@cli.Command(name: "refill", about: "Inspect and drive Refill from a terminal (the app is the main interface)")
+@cli.Command(name: "refill", about: "Control Refill. Prints JSON. <app> is an app ID, bundle ID or name; <device> is a UDID or device name")
 pub enum Command {
-    @cli.Command(help: "List the accounts signed in to Xcode (Apple Development certificates in the keychain)")
+    @cli.Command(help: "Apps, their devices and install state, and whether Refill.app is refreshing")
+    Status
+    @cli.Command(help: "Accounts signed in to Xcode, with App IDs used this week")
     Accounts
-    @cli.Command(help: "List paired physical devices")
+    @cli.Command(help: "Paired physical devices")
     Devices
-    @cli.Command(help: "Register an unsigned IPA and the devices to keep it installed on. A new build of an app already registered replaces it")
+    @cli.Command(help: "Register an unsigned IPA and the devices to keep it on. A new build of a registered app replaces it")
     Add {
         @cli.Command(positional: true) ipa: str
         @cli.Command(help: "Team ID or Apple ID to sign with; needed only with several accounts") account: Option<str>
-        @cli.Command(long: "device", help: "Device UDID; repeat for more") devices: Vec<str>
+        @cli.Command(long: "device", help: "Device to keep the app on; repeat for more. Needed for a new app") devices: Vec<str>
     }
-    @cli.Command(help: "Show apps, devices, and install expiry")
-    Status
-    @cli.Command(help: "Refresh every due target on a paired device once (fails while an agent is running)")
+    @cli.Command(help: "Replace an app's stored IPA with a new build and reinstall it everywhere")
+    Replace {
+        @cli.Command(positional: true) app: str
+        @cli.Command(positional: true) ipa: str
+    }
+    @cli.Command(help: "Keep an app on more devices")
+    AddDevices {
+        @cli.Command(positional: true) app: str
+        @cli.Command(long: "device", help: "Device to add; repeat for more") devices: Vec<str>
+    }
+    @cli.Command(help: "Reinstall an app on a device now, even if it isn't due or was deleted there")
+    Reinstall {
+        @cli.Command(positional: true) app: str
+        @cli.Command(positional: true) device: str
+    }
+    @cli.Command(help: "Stop refreshing an app on a device, leaving it installed")
+    Stop {
+        @cli.Command(positional: true) app: str
+        @cli.Command(positional: true) device: str
+    }
+    @cli.Command(help: "Uninstall an app from a device, or from every device, and stop refreshing it there")
+    Uninstall {
+        @cli.Command(positional: true) app: str
+        @cli.Command(positional: true) device: Option<str>
+    }
+    @cli.Command(help: "Forget an app. It stays installed on devices until it expires")
+    Remove {
+        @cli.Command(positional: true) app: str
+    }
+    @cli.Command(help: "Show, or set with on|off, whether Refill opens at login")
+    Login {
+        @cli.Command(positional: true) state: Option<str>
+    }
+    @cli.Command(help: "Refresh due targets (all with --force). Queues them for Refill.app when it is running, otherwise refreshes here")
     Refresh {
-        @cli.Command(help: "Refresh even if the install isn't due") force: bool
+        @cli.Command(help: "Include targets that aren't due") force: bool
+    }
+    @cli.Command(help: "Wait until an app's pending work on a device (or all its devices) finishes. Exits 1 if any failed")
+    Wait {
+        @cli.Command(positional: true) app: str
+        @cli.Command(positional: true) device: Option<str>
+        @cli.Command(help: "Seconds to wait (default 600)") timeout: Option<i64>
     }
     @cli.Command(help: "Sign an IPA for a device without recording or installing it")
     Sign {
@@ -29,6 +70,8 @@ pub enum Command {
     }
 }
 
+priv const WAIT_DEFAULT: i64 = 600
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, refill.Sql } {
         let command = cli.parse<Command>(std.os.args()) catch { u => return cli.report(u) }
@@ -36,40 +79,105 @@ pub fn main() -> u8 {
         let data = refill.data_dir(home)
         let temp = std.sys.Env.var("TMPDIR") ?? "/tmp"
         provide { refill.Paths.At(move home, move data, move temp) } {
-            execute(command) catch {
+            return execute(command) catch {
                 e => {
-                    std.sys.Stdio.eprintln("Error: ${e.message}")
-                    return 1
+                    emit(ErrorOut { error: e.message.clone() }) ?? ()
+                    1
                 }
             }
         }
-        0
     }
 }
 
-priv fn say(line: str) needs { std.sys.Stdio } fails { refill.Failure } {
-    std.sys.Stdio.write_out("$line\n") catch { e => fail refill.io(e) }
+priv fn emit<T: std.Json>(x: T) needs { std.sys.Stdio } fails { refill.Failure } {
+    std.sys.Stdio.write_out("${std.json.encode(x)}\n") catch { e => fail refill.io(e) }
 }
 
-priv fn execute(command: Command)
+/// Runs `command`, printing its result. Returns the exit code: 1 when the work it reports failed.
+priv fn execute(command: Command) -> u8
     needs { refill.Sql, refill.Paths, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
     fails { refill.Failure } {
     refill.make_dir(refill.Paths.data())?
     let db = refill.Db.open(refill.db_path())?
     defer refill.Db.close(move db)
     match command {
-        .Accounts => for a in refill.accounts()? {
-            say("${a.team}  ${a.name}  ${db.app_ids_used(a.team)?}/${refill.APP_ID_LIMIT} App IDs this week")?
+        .Status => emit(StatusOut { agent_running: agent_running()?, open_at_login: refill.opens_at_login(), apps: apps_out(db, .None)? })?
+        .Accounts => {
+            let out: Vec<AccountOut> = []
+            for a in refill.accounts()? {
+                out.push(AccountOut { team: a.team.clone(), apple_id: a.name.clone(), app_ids_used: db.app_ids_used(a.team)?, app_id_limit: refill.APP_ID_LIMIT })
+            }
+            emit(out)?
         }
-        .Devices => for d in refill.devices()? { say("${d.udid}  ${d.name}  (${d.tunnel_state})")? }
+        .Devices => {
+            let out: Vec<DeviceOut> = []
+            for d in refill.devices()? { out.push(DeviceOut { udid: d.udid.clone(), name: d.name.clone(), kind: d.kind.clone(), tunnel_state: d.tunnel_state.clone() }) }
+            emit(out)?
+        }
         .Add { ipa, account, devices } => {
-            if devices.is_empty() { refill.bail("pass at least one --device")? }
-            let chosen = choose_account(account)?
-            let name = refill.register_app(db, ipa, chosen.team, devices)?
-            say("$name → ${std.text.join(devices, ", ")}")?
+            let info = refill.ipa_info(ipa)?
+            let team = if refill.known_app(db, info.bundle_id)? is .Some(known) {
+                known.team.clone()
+            } else {
+                if devices.is_empty() { refill.bail("${info.name} is a new app; pass at least one --device")? }
+                choose_account(account)?.team.clone()
+            }
+            let udids: Vec<str> = []
+            if !devices.is_empty() { for d in paired_devices(devices)? { udids.push(d.udid.clone()) } }
+            let _ = refill.register_app(db, ipa, team, udids)?
+            let .Some(app) = refill.known_app(db, info.bundle_id)? else { fail refill.Failure { message: "${info.name} wasn't registered" } }
+            emit(app_json(db, app.id)?)?
         }
-        .Status => status(db)?
-        .Refresh { force } => refresh_once(db, force)?
+        .Replace { app, ipa } => {
+            let a = find_app(db, app)?
+            refill.replace_app(db, a, ipa)?
+            emit(app_json(db, a.id)?)?
+        }
+        .AddDevices { app, devices } => {
+            if devices.is_empty() { refill.bail("pass at least one --device")? }
+            let a = find_app(db, app)?
+            refill.add_devices(db, a.id, paired_devices(devices)?)?
+            emit(app_json(db, a.id)?)?
+        }
+        .Reinstall { app, device } => {
+            let a = find_app(db, app)?
+            db.request_reinstall(a.id, find_target(db, a, device)?.udid)?
+            emit(app_json(db, a.id)?)?
+        }
+        .Stop { app, device } => {
+            let a = find_app(db, app)?
+            db.remove_target(a.id, find_target(db, a, device)?.udid)?
+            emit(app_json(db, a.id)?)?
+        }
+        .Uninstall { app, device } => {
+            let a = find_app(db, app)?
+            let udid: Option<str> = match device {
+                .Some(d) => .Some(find_target(db, a, d)?.udid.clone())
+                .None => .None
+            }
+            db.request_uninstall(a.id, udid)?
+            emit(app_json(db, a.id)?)?
+        }
+        .Remove { app } => {
+            let a = find_app(db, app)?
+            let before = app_json(db, a.id)?
+            refill.remove_app(db, a.id)?
+            emit(RemovedOut { removed: before })?
+        }
+        .Login { state } => {
+            if state is .Some(s) {
+                if s == "on" {
+                    refill.set_open_at_login(true, app_executable()?)?
+                } else if s == "off" {
+                    refill.set_open_at_login(false, "")?
+                } else {
+                    refill.bail("login takes on or off, not $s")?
+                }
+            }
+            emit(LoginOut { open_at_login: refill.opens_at_login() })?
+        }
+        .Refresh { force } => return refresh(db, force)?
+        .Wait { app, device, timeout } => return wait(db, find_app(db, app)?, device, timeout ?? WAIT_DEFAULT)?
         .Sign { ipa, account, device, out } => {
             let chosen = choose_account(account)?
             let signer = refill.Signer { template: refill.template_dir()?, account: chosen, min_validity: refill.REFRESH_WITHIN }
@@ -78,9 +186,142 @@ priv fn execute(command: Command)
             defer refill.drop_dir(signed.dir)
             let dest = "$out/${refill.file_name(signed.app)}"
             let _ = refill.run("/usr/bin/ditto", [signed.app.clone(), dest.clone()])?
-            say("signed ${std.text.join(signed.bundle_ids, ", ")} → $dest (expires ${date(signed.expires)})")?
+            emit(SignOut { app: dest, bundle_ids: signed.bundle_ids.clone(), expires: date(signed.expires) })?
         }
     }
+    0
+}
+
+priv fn app_json(db: refill.Db, app_id: i64) -> AppOut needs { refill.Sql } fails { refill.Failure } {
+    let apps = apps_out(db, .Some(app_id))?
+    if apps.is_empty() { refill.bail("app $app_id is gone")? }
+    apps[0].clone()
+}
+
+/// Whether another process (Refill.app) holds the agent lock.
+priv fn agent_running() -> bool needs { std.sys.Fs, refill.Paths } fails { refill.Failure } {
+    let .Some(lock) = refill.try_lock()? else { return true }
+    std.sys.Fs.close_quiet(move lock)
+    false
+}
+
+/// Refill.app's own executable, for the login item. The CLI ships in `Refill.app/Contents/Helpers`.
+priv fn app_executable() -> str needs { std.sys.Process, std.sys.Fs } fails { refill.Failure } {
+    let me = std.sys.Process.self_path() catch { e => fail refill.io(e) }
+    let exe = "${refill.parent(refill.parent(me))}/MacOS/Refill"
+    if !refill.exists(exe) { refill.bail("login on needs the refill inside Refill.app/Contents/Helpers")? }
+    exe
+}
+
+/// Refreshes due targets here, or queues them for the running app's agent. `force` includes every
+/// target except apps the user deleted from a device.
+priv fn refresh(db: refill.Db, force: bool) -> u8
+    needs { refill.Sql, refill.Paths, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { refill.Failure } {
+    let at = refill.now()
+    let picked: Vec<refill.Target> = []
+    for t in db.targets()? { if force || refill.is_due(t, at) { picked.push(t.clone()) } }
+    let .Some(lock) = refill.try_lock()? else {
+        if force {
+            for t in picked { if !t.missing && !t.uninstall { db.request_reinstall(t.app.id, t.udid)? } }
+        }
+        emit(RefreshOut { ran_here: false, apps: grouped(db, current(db, picked)?)? })?
+        return 0
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    let failed = refill.refresh(db, force)?.any({ o => !(o.error is .None) })
+    emit(RefreshOut { ran_here: true, apps: grouped(db, current(db, picked)?)? })?
+    if failed { 1 } else { 0 }
+}
+
+/// The current state of `targets`, leaving out those since forgotten.
+priv fn current(db: refill.Db, targets: [refill.Target]) -> Vec<refill.Target> needs { refill.Sql } fails { refill.Failure } {
+    let out: Vec<refill.Target> = []
+    for t in db.targets()? {
+        if targets.any({ p => p.app.id == t.app.id && p.udid == t.udid }) { out.push(t.clone()) }
+    }
+    out
+}
+
+/// Polls until none of the app's targets (or the one on `device`) has work pending, then prints
+/// them. Exits 1 if any ended in an error. Needs the running app, which does the work.
+priv fn wait(db: refill.Db, app: refill.App, device: Option<str>, timeout: i64) -> u8
+    needs { refill.Sql, refill.Paths, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { refill.Failure } {
+    if !agent_running()? { refill.bail("Refill.app isn't running, so nothing will change; open it, or run refill refresh")? }
+    let udid: Option<str> = match device {
+        .Some(d) => .Some(find_target(db, app, d)?.udid.clone())
+        .None => .None
+    }
+    let deadline = refill.now() + timeout
+    while true {
+        let at = refill.now()
+        let mine: Vec<refill.Target> = []
+        for t in db.targets()? {
+            if t.app.id != app.id { continue }
+            if udid is .Some(u) && u != t.udid { continue }
+            mine.push(t.clone())
+        }
+        if !mine.any({ t => !(t.phase is .None) || refill.is_due(t, at) }) {
+            emit(app_out(app, mine))?
+            return if mine.any({ t => !(t.last_error is .None) }) { 1 } else { 0 }
+        }
+        if at >= deadline {
+            let states: Vec<str> = []
+            for t in mine { states.push("${t.device_name}: ${state_of(t)}") }
+            refill.bail("timed out after ${timeout}s (${std.text.join(states, ", ")})")?
+        }
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+    0
+}
+
+priv fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+
+/// The registered app named by ID, bundle ID (as signed or as in the IPA) or name.
+priv fn find_app(db: refill.Db, wanted: str) -> refill.App needs { refill.Sql } fails { refill.Failure } {
+    let apps = db.apps()?
+    for a in apps { if "${a.id}" == wanted || refill.is_app(a, wanted) { return a.clone() } }
+    let hits: Vec<refill.App> = []
+    for a in apps { if lower(a.name) == lower(wanted) { hits.push(a.clone()) } }
+    if hits.len() == 1 { return hits[0].clone() }
+    let listed: Vec<str> = []
+    for a in (if hits.is_empty() { apps } else { hits }) { listed.push("${a.id} ${a.name} (${a.bundle_id})") }
+    let what = if hits.is_empty() { "no app" } else { "several apps match" }
+    fail refill.Failure { message: "$what $wanted; apps: ${std.text.join(listed, ", ")}" }
+}
+
+/// The app's target on the device named by UDID or name.
+priv fn find_target(db: refill.Db, app: refill.App, wanted: str) -> refill.Target needs { refill.Sql } fails { refill.Failure } {
+    let mine: Vec<refill.Target> = []
+    for t in db.targets()? { if t.app.id == app.id { mine.push(t.clone()) } }
+    for t in mine { if t.udid == wanted { return t.clone() } }
+    let hits: Vec<refill.Target> = []
+    for t in mine { if lower(t.device_name) == lower(wanted) { hits.push(t.clone()) } }
+    if hits.len() == 1 { return hits[0].clone() }
+    let listed: Vec<str> = []
+    for t in mine { listed.push("${t.device_name} (${t.udid})") }
+    let what = if hits.is_empty() { "${app.name} isn't kept on" } else { "several of ${app.name}'s devices are named" }
+    fail refill.Failure { message: "$what $wanted; its devices: ${std.text.join(listed, ", ")}" }
+}
+
+/// The paired devices named by UDID or name, in order.
+priv fn paired_devices(wanted: [str]) -> Vec<refill.Device>
+    needs { std.sys.Process, std.sys.Fs, refill.Paths } fails { refill.Failure } {
+    let paired = refill.devices()?
+    let listed: Vec<str> = []
+    for d in paired { listed.push("${d.name} (${d.udid})") }
+    let out: Vec<refill.Device> = []
+    for w in wanted {
+        let hits: Vec<refill.Device> = []
+        for d in paired { if d.udid == w { hits.push(d.clone()) } }
+        if hits.is_empty() { for d in paired { if lower(d.name) == lower(w) { hits.push(d.clone()) } } }
+        if hits.len() != 1 {
+            let what = if hits.is_empty() { "no paired device" } else { "several paired devices are named" }
+            fail refill.Failure { message: "$what $w; paired: ${std.text.join(listed, ", ")}" }
+        }
+        out.push(hits[0].clone())
+    }
+    out
 }
 
 /// The account named by team ID or Apple ID, or the only one when not named.
@@ -100,29 +341,3 @@ priv fn choose_account(wanted: Option<str>) -> refill.Account
     if all.len() > 1 { refill.bail("several accounts; pass --account with one of: $listed")? }
     all[0].clone()
 }
-
-priv fn status(db: refill.Db) needs { refill.Sql, std.sys.Stdio } fails { refill.Failure } {
-    for t in db.targets()? {
-        let expires = match t.expires {
-            .Some(e) => "expires ${date(e)}"
-            .None => "never installed"
-        }
-        say("${t.app.name} (${t.app.bundle_id}, team ${t.app.team})  ${t.device_name}  $expires")?
-        if t.last_error is .Some(e) { say("  last error: ${e.lines().get(0) ?? ""}")? }
-    }
-}
-
-priv fn refresh_once(db: refill.Db, force: bool)
-    needs { refill.Sql, refill.Paths, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
-    fails { refill.Failure } {
-    let .Some(lock) = refill.try_lock()? else {
-        fail refill.Failure { message: "an agent is already refreshing (Refill is running)" }
-    }
-    defer std.sys.Fs.close_quiet(move lock)
-    for o in refill.refresh(db, force)? {
-        if o.error is .None { say(o.line())? } else { std.sys.Stdio.eprintln(o.line()) }
-    }
-}
-
-/// Formats Unix seconds as an ISO 8601 UTC timestamp.
-priv fn date(secs: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1_000_000_000 }) }
