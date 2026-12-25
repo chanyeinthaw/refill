@@ -1,4 +1,4 @@
-/// Refill Blood.app: the menu bar app that shows and refreshes everything.
+/// Refill.app: the menu bar app that shows and refreshes everything.
 Package {
     name: "app"
     entry: "app.main"

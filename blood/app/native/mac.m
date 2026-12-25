@@ -48,12 +48,12 @@ void refill_mac_start(void) {
         icon.size = NSMakeSize(18, 18);
         icon.template = YES;
         g_item.button.image = icon;
-        g_item.button.toolTip = @"Refill Blood";
-        g_item.button.accessibilityLabel = @"Refill Blood";
+        g_item.button.toolTip = @"Refill";
+        g_item.button.accessibilityLabel = @"Refill";
         NSMenu *menu = [NSMenu new];
-        [menu addItemWithTitle:@"Open Refill Blood" action:@selector(open:) keyEquivalent:@""].target = g_tray;
+        [menu addItemWithTitle:@"Open Refill" action:@selector(open:) keyEquivalent:@""].target = g_tray;
         [menu addItem:NSMenuItem.separatorItem];
-        [menu addItemWithTitle:@"Quit Refill Blood" action:@selector(quit:) keyEquivalent:@""].target = g_tray;
+        [menu addItemWithTitle:@"Quit Refill" action:@selector(quit:) keyEquivalent:@""].target = g_tray;
         g_item.menu = menu;
     }
 }

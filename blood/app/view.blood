@@ -118,7 +118,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 priv fn toolbar(s: State, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { pad: ui.Insets { left: 88.0, top: 0.0, right: 12.0, bottom: 0.0 } })
     v.row("toolbar", ui.Box { h: .Fixed(TOOLBAR), gap: 4.0, align: .Center, style: st }) { mut v =>
-        words(mut v, "title", "Refill Blood", false, true, TEXT)
+        words(mut v, "title", "Refill", false, true, TEXT)
         v.space()
         if s.snap.accounts.len() == 1 {
             let used = s.snap.accounts[0].used

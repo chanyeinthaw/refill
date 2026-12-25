@@ -3,7 +3,7 @@
 /// account and keychain.
 namespace refill
 
-pub const APP_IDENTIFIER: str = "dev.refill.blood"
+pub const APP_IDENTIFIER: str = "dev.refill.app"
 
 priv fn login_plist() -> str needs { Paths } { "${Paths.home()}/Library/LaunchAgents/$APP_IDENTIFIER.plist" }
 

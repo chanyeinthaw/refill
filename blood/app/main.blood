@@ -1,4 +1,4 @@
-/// Refill Blood.app: the main way to use Refill. Shows registered apps, the devices they're kept on
+/// Refill.app: the main way to use Refill. Shows registered apps, the devices they're kept on
 /// and live refresh status, and runs the refresh agent itself. Closing the window keeps it running;
 /// `--hidden` (used by Open at login) starts it without a window.
 namespace app
@@ -90,7 +90,7 @@ priv fn window_loop(hidden: bool, jobs: std.sync.Channel<Job>, events: std.sync.
 
 priv fn declare(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if !s.window { return }
-    sh.window_with(ui.app.MAIN, "Refill Blood", ui.app.WindowSpec {
+    sh.window_with(ui.app.MAIN, "Refill", ui.app.WindowSpec {
         kind: .Standard { initial_size: ui.app.Size.new(520.0, 600.0), toolbar: .Unified {} }
         theme: .Light
     })

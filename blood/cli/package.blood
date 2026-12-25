@@ -1,4 +1,4 @@
-/// `refill-blood`: the debugging companion to the app. Shares its database.
+/// `refill`: the debugging companion to the app. Shares its database.
 Package {
     name: "refill_cli"
     entry: "refill_cli.main"

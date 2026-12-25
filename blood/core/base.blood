@@ -44,9 +44,9 @@ pub layer Paths.At(move home: str, move data: str, move temp: str): Paths {
     fn temp() -> str { temp.clone() }
 }
 
-/// `~/Library/Application Support/Refill Blood`, or `REFILL_DATA_DIR` when set.
+/// `~/Library/Application Support/Refill`, or `REFILL_DATA_DIR` when set.
 pub fn data_dir(home: str) -> str needs { std.sys.Env } {
-    std.sys.Env.var("REFILL_DATA_DIR") ?? "$home/Library/Application Support/Refill Blood"
+    std.sys.Env.var("REFILL_DATA_DIR") ?? "$home/Library/Application Support/Refill"
 }
 
 /// Unix seconds now.

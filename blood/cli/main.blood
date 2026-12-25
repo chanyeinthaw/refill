@@ -1,8 +1,8 @@
-/// Debugging companion to Refill Blood.app, which is the main way to use Refill. Shares its database.
+/// Debugging companion to Refill.app, which is the main way to use Refill. Shares its database.
 namespace refill_cli
 
 @derive(cli.Command)
-@cli.Command(name: "refill-blood", about: "Inspect and drive Refill Blood from a terminal (the app is the main interface)")
+@cli.Command(name: "refill", about: "Inspect and drive Refill from a terminal (the app is the main interface)")
 pub enum Command {
     @cli.Command(help: "List the accounts signed in to Xcode (Apple Development certificates in the keychain)")
     Accounts
@@ -116,7 +116,7 @@ priv fn refresh_once(db: refill.Db, force: bool)
     needs { refill.Sql, refill.Paths, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
     fails { refill.Failure } {
     let .Some(lock) = refill.try_lock()? else {
-        fail refill.Failure { message: "an agent is already refreshing (Refill Blood is running)" }
+        fail refill.Failure { message: "an agent is already refreshing (Refill is running)" }
     }
     defer std.sys.Fs.close_quiet(move lock)
     for o in refill.refresh(db, force)? {
