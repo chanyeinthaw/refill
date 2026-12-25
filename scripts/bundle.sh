@@ -1,16 +1,20 @@
 #!/bin/sh
-# Builds target/release/Refill.app. With --install, also copies it to /Applications.
-# assets/Refill.icns is generated from assets/icon.svg (see the comment in that file).
+# Builds build/Refill.app and the build/refill CLI. With --install, also copies the app
+# to /Applications.
 set -eu
 cd "$(dirname "$0")/.."
+PATH="$HOME/.blood/bin:$PATH"
+version=0.1.0
 
-cargo build --release -p refill-app
-app=target/release/Refill.app
+mkdir -p build
+blood build app.main -o build/refill-app
+blood build refill_cli.main -o build/refill
+app="build/Refill.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/refill-app "$app/Contents/MacOS/Refill"
+mv build/refill-app "$app/Contents/MacOS/Refill"
 cp assets/Refill.icns "$app/Contents/Resources/Refill.icns"
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+cp assets/tray.png "$app/Contents/Resources/tray.png"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -25,6 +29,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>

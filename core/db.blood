@@ -5,8 +5,8 @@ namespace refill
 pub const APP_ID_LIMIT: i64 = 10
 priv const WEEK: i64 = 604_800
 
-/// `apps`, `targets`, `installs` and `app_ids`. `user_version` 6 is the schema of the Rust Refill,
-/// so either app can open the other's database.
+/// `apps`, `targets`, `installs` and `app_ids`. `user_version` 6 is the schema the earlier Rust
+/// Refill left behind, so its databases open as they are.
 priv const SCHEMA_VERSION: i64 = 6
 
 @derive(Eq)

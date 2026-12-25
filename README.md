@@ -13,7 +13,7 @@ It replaces AltStore and SideStore on a Mac that stays on. It uses Apple's own t
 - A Mac with Xcode, signed in to your Apple ID in **Xcode → Settings → Accounts**.
 - iPhones or iPads paired with the Mac and reachable over the network. Pair a device once in
   **Xcode → Window → Devices and Simulators**.
-- Rust, to build Refill.
+- [Blood](https://blood-lang.org) 0.0.22, to build Refill. Its installer puts it in `~/.blood`.
 
 ## Install
 
@@ -23,7 +23,8 @@ cd refill
 ./scripts/bundle.sh --install
 ```
 
-This builds `Refill.app` and copies it to `/Applications`.
+This builds `Refill.app` and the `refill` CLI in `build`, and copies the app to `/Applications`.
+Quit Refill before reinstalling it.
 
 ## Use
 
@@ -86,9 +87,9 @@ account has its own App ID limit.
 The `refill` CLI shares the app's database and is meant for debugging:
 
 ```sh
-cargo run -p refill-cli -- status
-cargo run -p refill-cli -- accounts
-cargo run -p refill-cli -- devices
+build/refill status
+build/refill accounts
+build/refill devices
 ```
 
 `refill refresh` doesn't run while Refill.app is running, because only one copy refreshes at a
@@ -98,13 +99,14 @@ time.
 
 | Path | Contents |
 | --- | --- |
-| `crates/core` | Provisioning, signing, devices, accounts, the database, and the refresh agent |
-| `crates/app` | Refill.app, built with [Rune](https://github.com/anomalyco/rune) |
-| `crates/cli` | The debugging CLI |
-| `template` | The Xcode project used to fetch profiles (generated from `project.yml` with XcodeGen) |
+| `core` | Provisioning, signing, devices, accounts, the database, and the refresh agent |
+| `core/native/sqlite.c` | Bindings to the system SQLite |
+| `app` | Refill.app, built with Blood's `ui` package |
+| `app/native/mac.m` | The menu bar icon, native menus, file picker, and window setup |
+| `cli` | The debugging CLI |
+| `template` | The Xcode project used to fetch profiles (generated from `project.yml` with XcodeGen). `core/template.blood` embeds a copy |
 | `assets` | App and menu bar icons (SVG sources and generated files) |
-| `scripts/bundle.sh` | Builds `Refill.app` |
-| `blood` | [Refill rewritten in Blood](blood/README.md), a drop-in replacement for the Rust app |
+| `scripts/bundle.sh` | Builds `Refill.app` and the CLI |
 
 ## License
 
